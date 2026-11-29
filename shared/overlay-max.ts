@@ -61,3 +61,18 @@ export function wrapTab(count: number, index: number, shift: boolean): number | 
   if (shift && index === 0) return count - 1
   return null
 }
+
+// F-392 (Shubham, 29 Nov 2026: "and rememebr the notes have differnt maximize and assintatn have differnet"; asked which tabs, he answered "Two"): the Assistant chat tab and the Notes tab each keep THEIR OWN maximized size.
+// A tab follows one of two flags: 'notes' for the Notes tab, and 'main' (the flag that was always the whole panel's: its key is the same, so a device keeps its remembered size) for the Assistant chat tab and, as they
+// always did, for every other tab of the panel (Goals, Questions, Tab 5: they follow the one flag, which is the Assistant's now). With the device setting off (the old way) every tab follows 'main': one size for the
+// whole panel, as in build 1853.
+export type MaxSlot = 'main' | 'notes'
+
+/**
+ * Which flag the tab on show follows. `own` is the device setting "Notes and Assistant keep their own size" (on to start with). F-394: `pinnedOnShow` is a chat pinned into the pane and shown instead of the Assistant: it is no
+ * tab of the Assistant's (the tab last chosen stays chosen under it), so it follows the Assistant's flag whatever that tab is, as every tab but Notes does.
+ */
+export const maxSlotOf = (tab: string, own: boolean, pinnedOnShow = false): MaxSlot => (own && !pinnedOnShow && tab === 'notes' ? 'notes' : 'main')
+
+/** The device setting as it is kept: on unless it is stored as exactly "0" (a new device, junk and no storage are all on). */
+export const parseOwnMax = (raw: unknown): boolean => raw !== '0'

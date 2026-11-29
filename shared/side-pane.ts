@@ -24,6 +24,9 @@ export const effectiveSubject = (pinned: string | null, chosen: PaneSubject | nu
 export const MAIN_HAS_IT = 'This chat is open in the main window, so type there. Open another chat there and it is yours to type in here again.'
 export const paneBlockedReason = (openInMain: boolean): string | null => (openInMain ? MAIN_HAS_IT : null)
 
+/** F-394: the device setting "Pinned chat: keep the Assistant's tabs": on unless it is stored as exactly "0" (a new device, junk and no storage are all on). */
+export const parseKeepTabs = (raw: unknown): boolean => raw !== '0'
+
 /** The words on the pin button for one agent, by what the pane is showing: the button shows it when the agent is not in the pane's view, and takes it away when it is. */
 export function pinWords(agentName: string, inView: boolean): { label: string; title: string } {
   return inView

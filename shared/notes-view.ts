@@ -43,3 +43,21 @@ export function viewAfterRows(meaning: 'new' | 'delete', before: number, after: 
   if (meaning === 'new') return after > before ? 'note' : null
   return after < before ? 'list' : null
 }
+
+// F-392 (Shubham, 29 Nov 2026: "or if i maximize notes then notes file should show in the left and notes on the right"; "also one more thing in the maximiize 20%  of the left should be notes fiels" / "and rihgt should be notes when we
+// maximuize liek it is in the cmr"): a MAXIMIZED Notes tab shows the list on the left and the open note on the right, both at once, like the CRM's own notebook page (its list is a 280px column from its `md` breakpoint,
+// 768px, and the note takes the rest): the list is 20% of the width and never narrower than the CRM's 280px (17.5rem), so a row always shows its title. Below the CRM's own breakpoint a 20% list would be unusably thin
+// (a 360px phone, a narrow window): a maximized Notes keeps the one-at-a-time layout there. The normal panel keeps F-390: the list first, a note opens inside it. The old stacked layout (the setting "Notes: one note at a
+// time" off) is the old stacked layout everywhere, maximized or not.
+export const NOTES_TWO_PANE_MIN = 768
+/** The list's share of the width, in percent, and its floor in rem (the CRM's own 280px column): the CSS (src/overlay-notes/notes-one.css) has these two numbers and a test holds them equal. */
+export const NOTES_LIST_SHARE = 20
+export const NOTES_LIST_MIN_REM = 17.5
+
+/** 'stacked': the list over the open note (the old way). 'one': the list, and a note inside it, one at a time. 'two': the list on the left and the open note on the right. */
+export type NotesPanes = 'stacked' | 'one' | 'two'
+
+export function notesPanes(layout: NotesLayout, maximized: boolean, wide: boolean): NotesPanes {
+  if (layout === 'both') return 'stacked'
+  return maximized && wide ? 'two' : 'one'
+}
