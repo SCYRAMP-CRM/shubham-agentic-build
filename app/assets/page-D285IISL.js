@@ -1,1 +1,0 @@
-import{i as e}from"./navigation-BVg_Q31q.js";function t(){e(`/goals`)}export{t as default};

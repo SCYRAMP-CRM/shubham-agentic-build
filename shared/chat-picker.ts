@@ -78,12 +78,12 @@ export const floorSelectRows = (floors: readonly PickFloor[]): SelectRow[] => fl
 export const chatSelectRows = (floor: PickFloor | null): SelectRow[] => (floor?.agents ?? []).map(a => ({ id: a.id, name: a.name, boss: a.isBoss, hint: withOwner(a.label, a.owner), status: a.status, mark: a.ownerMark }))
 
 export type SelectTab = 'floor' | 'chat'
-/** In the order drawn: Floor, then Chat. The Chat tab is the one that opens. */
+/** In the order drawn: Floor, then Chat. The Floor tab is the one that opens (F-388; F-373 opened on Chat). */
 export const SELECT_TABS: readonly { value: SelectTab; label: string }[] = [
   { value: 'floor', label: 'Floor' },
   { value: 'chat', label: 'Chat' },
 ]
-export const SELECT_TAB_START: SelectTab = 'chat'
+export const SELECT_TAB_START: SelectTab = 'floor'
 
 /** The tab a key goes to from `current`: Left and Right (they wrap), Home and End; null for any other key. */
 export function nextTab(current: SelectTab, key: string): SelectTab | null {
