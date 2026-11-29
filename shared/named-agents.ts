@@ -56,6 +56,26 @@ export function cleanName(raw: unknown): Cleaned {
   return { ok: true, name }
 }
 
+// F-383 H1 delta (Agent 14's N1 and N3): somebody else's words SHOWN as text (a CRM person's name, the CRM's own sentence) are not refused for what is in them, as a name typed here is (cleanName): they are CLEANED to be
+// drawn. The same rule says what is hidden (HIDDEN: control, format, which holds the bidi and zero-width characters, separators, private-use, unassigned), so there is one definition of it. A tab or a line break is a space,
+// every kind of space is one space, whatever is hidden is taken out, the text is trimmed and, when it is longer than `max` characters, cut with an ellipsis (the cut is `max` characters in all). Only the first
+// WORK_MAX units of a text are worked on.
+const HIDDEN_EVERYWHERE = new RegExp(HIDDEN.source, 'gu')
+const LINE_BREAKS = /[\t\n\v\f\r\p{Zl}\p{Zp}]/gu
+
+/** How much of a text is worked on, whatever the cap: far more than a name or a sentence needs, so a long run of hidden characters in front of one does not hide it, and little enough that nobody can make this slow. */
+const WORK_MAX = 10_000
+
+/** What is left of `raw` to draw: '' when it is not text or nothing is left. */
+export function cleanDisplay(raw: unknown, max: number): string {
+  if (typeof raw !== 'string') return ''
+  // (a half pair at the cut is a lone surrogate, which is hidden and goes)
+  const head = raw.length > WORK_MAX ? raw.slice(0, WORK_MAX) : raw
+  const text = head.normalize('NFC').replace(LINE_BREAKS, ' ').replace(HIDDEN_EVERYWHERE, '').replace(SPACES, ' ').trim()
+  const chars = [...text]
+  return chars.length > max ? `${chars.slice(0, max - 1).join('').trimEnd()}…` : text
+}
+
 /** What two names must differ in: case and accents do not count ("Zoë" and "zoe" are one name). */
 export const foldName = (name: string): string => name.normalize('NFD').replace(MARKS, '').toLowerCase().normalize('NFC')
 
