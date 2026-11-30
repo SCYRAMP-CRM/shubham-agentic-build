@@ -35,11 +35,14 @@ export interface TabAccess {
  */
 export const rowShown = (access: TabAccess, choice: TabsChoice): boolean => (choice === 'two' ? access.goals : access.goals || access.notes)
 
-/** The tabs in the row, in order. When no row is shown, only the chat. */
-export function visibleTabs(access: TabAccess, choice: TabsChoice): readonly OverlayTab[] {
+/**
+ * The tabs in the row, in order. When no row is shown, only the chat. F-397: `notesInRow` false leaves the Notes tab out of the row (Notes is its own window, src/overlay/NotesWindow.tsx): the row is shown, and the other tabs
+ * are there, exactly as they were for a person who has Notes; only the Notes tab is gone. The default is the row as it always was.
+ */
+export function visibleTabs(access: TabAccess, choice: TabsChoice, notesInRow = true): readonly OverlayTab[] {
   if (!rowShown(access, choice)) return ['chat']
   if (choice === 'two') return ['chat', 'goals']
-  return OVERLAY_TAB_ORDER.filter(t => (t === 'goals' ? access.goals : t === 'notes' ? access.notes : true))
+  return OVERLAY_TAB_ORDER.filter(t => (t === 'goals' ? access.goals : t === 'notes' ? access.notes && notesInRow : true))
 }
 
 /** The tab on show: a tab that is not in the row (signed out, another person, a setting changed, access closed after it was opened) shows the chat. */
