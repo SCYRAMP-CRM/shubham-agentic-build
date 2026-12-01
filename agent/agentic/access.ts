@@ -118,6 +118,8 @@ export const POLICY: readonly [string, RegExp, Rule][] = [
   // F-374: the list of named agents (the Agents (Shubham) page): the owners of the app, each route asking for a signed-in person who is an administrator.
   ['GET', /^\/named-agents$/, OWNER],
   ['POST', /^\/named-agents$/, OWNER],
+  // TRIAD memory step 2: the agent record for the Overview tab, the owners' only (the route asks for a signed-in administrator, then reads through the one access function).
+  ['GET', /^\/agent-records$/, OWNER],
   ['GET', /^\/heartbeat$/, OWNER],
   ['POST', /^\/heartbeat\/morning$/, OWNER],
   ['PATCH', /^\/heartbeat$/, OWNER],

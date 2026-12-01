@@ -3,8 +3,8 @@ import { createBackup, KEEP, type Backup, type BackupOptions } from './backup.ts
 import { clearPassword, DEFAULT_WHERE, lockToThisUser, savePassword } from './connection.ts'
 import { createAppDb, statusOf, type AppDb, type AppDbOptions } from './pool.ts'
 
-// TRIAD step 1: what the hub runs: the one pool (pool.ts), the daily backup (backup.ts) and the status the Settings page shows ("App database: ready"). Nothing in the app reads or writes a table through it yet
-// (steps 2 to 12 do); the only things that touch the database today are the status check (a `select 1` and a count of migrations, at most once a minute) and the daily pg_dump.
+// TRIAD step 1: what the hub runs: the one pool (pool.ts), the daily backup (backup.ts) and the status the Settings page shows ("App database: ready"). Since step 2 the agent record (agentic/agent-records.ts) reads and writes the tables of agents
+// through its pool (steps 3 to 12 will add more); besides that, the status check (a `select 1` and a count of migrations, at most once a minute) and the daily pg_dump touch the database.
 
 export interface AppDbServiceOptions {
   /** The agentic state folder (app-db.json, app-db.pass). */
@@ -38,7 +38,7 @@ export interface AppDbService {
   /** One tick of the hub's own timer: the status (cached) and, when the database is ready, a backup if one is due. */
   tick(): Promise<void>
   backup: Backup
-  /** The ONE pool, for the steps that come after this one. Nothing calls it yet. */
+  /** The ONE pool: used by the agent record (step 2) and, later, by the steps that come after it. */
   db: AppDb
   close(): Promise<void>
 }

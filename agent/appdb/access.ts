@@ -1,6 +1,6 @@
 import { isAgentId, isChatId, isHumanId, type AgentId, type ChatId, type HumanId } from './ids.ts'
 
-// TRIAD step 1: THE ONE ACCESS FUNCTION. Every read of the app's database that returns what a person, an agent or a run said will go through `mayRead` / `readable` (steps 6 and 7 call it; today only its tests do).
+// TRIAD step 1: THE ONE ACCESS FUNCTION. Every read of the app's database that returns what a person, an agent or a run said will go through `mayRead` / `readable` (steps 6 and 7 call it; since step 2 the agent record's list does, and its tests).
 // The server, never the model, says who is asking: `asker` is made by the hub from the signed-in person, the chat's own key, or the run's own start; nothing a chat sends can name another asker.
 //
 // DEFAULT DENY, in two stages, both must say yes:

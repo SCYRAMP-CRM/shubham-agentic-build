@@ -184,6 +184,7 @@ import { createAssistantSettings, goalsPageCall } from './assistant-settings.ts'
 import { createQuickSettings } from './quick-settings.ts'
 import { createChatSettings } from './chat-settings.ts'
 import { createNamedAgents, type NamedAgentsStore } from './named-agents.ts'
+import { createAgentRecords, humanAsker, hubRules, type AgentRecords } from './agent-records.ts'
 import { createGoalAddCap, GOAL_ADD_ALL_CAP_WORDS, GOAL_ADD_CAP_WORDS, GOAL_ADD_OTHER_PERSON_WORDS } from './goal-add-cap.ts'
 import { createQuickForwarding } from './quick-forwarding.ts'
 import { quickUntappedSender } from '../../shared/quick-forwarding.ts'
@@ -899,7 +900,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
   // F-345: "Chats put tasks in Goals" (the hub's one choice, default on; see tasksToGoalsFor). Declared here, before any chat can start.
   const tasksToGoalsStore = createChatSettings(path.join(o.dir, 'chat-settings.json'))
   // F-374 (Shubham, 27 Nov 2026: "Please create an Add Agent button and only have the name in it"; the page "Agents (Shubham)", /agents-new): the list of NAMED AGENTS, an agent being ONLY a name, in one small file
-  // (named-agents.json) on the hub. Read and written only by the two /named-agents routes (the owner's page); no chat tool, no floor, no notebook and no memory layer touches it.
+  // (named-agents.json) on the hub. Read and written only by the /named-agents routes and the agent record (TRIAD memory step 2, below); no chat tool, no floor, no notebook and no memory layer touches it.
   const namedAgents = createNamedAgents({ dir: o.dir, log })
   if (tasksToGoalsStore.unreadable()) log?.warn('chats put tasks in Goals: the saved choice (chat-settings.json) could not be read; chats start the old way (no standing paragraph) until he chooses again in Settings')
   // F-345 (Agent 14's read): at most 20 new goals an hour from one agent's chat, and 60 across all chats (toolFor's crm_goal_add case, the one place; the owner's hand-add is a person's tap and is not counted).
@@ -1267,11 +1268,16 @@ export function createAgentic(o: AgenticOptions): Agentic {
   // F-332 step 1: the client of the NEW standalone memory (its door and its key file are in <dir>/memory-door.json; memory-door.ts). It is used from one place only: memoryDoorOwner below.
   const memoryDoor = createMemoryDoor({ dir: o.dir, admins: () => o.auth?.admins() ?? [SBSKRRT_OWNER.id], ownerId: SBSKRRT_OWNER.id, ...(log ? { log } : {}), ...(o.memoryDoorTest ? { test: o.memoryDoorTest } : {}) })
   // TRIAD memory step 1: the app's OWN Postgres database (agent/appdb): one pool, one setting (app-db.json), the password in a sealed file or the hub's environment, a daily backup, a status line. Made only when main.ts
-  // asks (the Server); it opens NOTHING until a password exists. Nothing in this app reads or writes a table through it yet. It is used from one place only: appDbOwner below, and the timer under it.
+  // asks (the Server); it opens NOTHING until a password exists. Since step 2 the agent record (agentRecords, below) reads and writes the tables of agents through it; nothing else does. It is used by appDbOwner below, the timer under it and the agent record.
   const appDb: AppDbService | null = o.appDb ? createAppDbService({ dir: o.dir, backupDir: o.appDb.backupDir, useEnv: true, ...(log ? { log } : {}), ...(o.appDbTest ? { test: o.appDbTest } : {}) }) : null
   // A tick every five minutes on the hub: the status (a real check at most once a minute) and, when the database is ready, the backup if a day has gone by. A member PC's agent never touches it.
-  const appDbTimer = appDb ? setInterval(() => { if (mode() !== 'member') void appDb.tick().catch(() => {}) }, 5 * 60_000) : null
+  // TRIAD memory step 2: the agent record. The one-time import of named-agents.json and the catch-up run from the SAME tick (and once soon after the hub starts), only when the database is ready.
+  const agentRecords: AgentRecords = createAgentRecords({ appDb: () => (mode() === 'member' ? null : appDb), file: namedAgents, rules: () => hubRules(() => o.auth?.admins() ?? [SBSKRRT_OWNER.id]), ...(log ? { log } : {}) })
+  const appDbTick = () => { if (mode() !== 'member') void appDb?.tick().then(() => agentRecords.sync()).catch(() => {}) }
+  const appDbTimer = appDb ? setInterval(appDbTick, 5 * 60_000) : null
   appDbTimer?.unref()
+  const appDbFirst = appDb ? setTimeout(appDbTick, 20_000) : null
+  appDbFirst?.unref()
   // F-056: the task list (the Tasks tab, and the chats' task tools), kept on the hub like the floors.
   // Behind TaskStore (tasks.ts): a hosted database can take its place without anything else changing.
   const tasks = createFileTaskStore(path.join(o.dir, 'tasks.json'))
@@ -6494,10 +6500,18 @@ export function createAgentic(o: AgenticOptions): Agentic {
    * then every non-person (humanOnly: the open app, a machine token, an expired cookie), then a person who is not an administrator (403). Fail closed here as well as in the policy row (OWNER).
    */
   function namedAgentsOwner(r: MountRequest): NamedAgentsStore {
+    agentsPageOwner(r)
+    return namedAgents
+  }
+  /** TRIAD memory step 2: the same guard, in the same order, for the routes that go through the agent record (the list for the Overview, and Add Agent, which writes the app database too). Returns the agent records. */
+  function agentRecordsOwner(r: MountRequest): AgentRecords {
+    agentsPageOwner(r)
+    return agentRecords
+  }
+  function agentsPageOwner(r: MountRequest): void {
     if (r.headers['x-sad-chat-key'] !== undefined) throw authError(403, 'Only the owner\'s page may do this; not a chat tool.', 'not-yours')
     humanOnly(r)
     if (!access.isAdmin(callerOf(r))) throw authError(403, 'The agents list is for the owners of this app.', 'admin-only')
-    return namedAgents
   }
   /**
    * F-359: GET /beats -> { engineOn, unreadable, beats: { "<floorId>|<agentId>": ChatBeatView } }. A signed-in person (humanOnly: a chat's key and a machine token are refused) who is the FIRST owner by id (firstOwnerOnly: a second owner too).
@@ -9877,6 +9891,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
       if (problem) throw apiError(400, problem)
       const status = await service.setPassword(body.password)
       log?.info('app database: a password was saved')
+      // TRIAD memory step 2: now that the database may be ready, the one-time import of the old agents file is tried at once (and again by the timer); it never throws and answers nothing here.
+      void agentRecords.sync()
       return status
     }],
     ['DELETE', /^\/app-db\/password$/, async (_, r) => {
@@ -9888,7 +9904,15 @@ export function createAgentic(o: AgenticOptions): Agentic {
     }],
     // F-374: the list of named agents ("Agents (Shubham)"): the owners' page lists them and adds one; the body's `name` is all that is read. Each row first asks namedAgentsOwner(r).
     ['GET', /^\/named-agents$/, (_, r) => ({ agents: namedAgentsOwner(r).list() })],
-    ['POST', /^\/named-agents$/, (_, r) => ({ agent: namedAgentsOwner(r).add(r.body) })],
+    // TRIAD memory step 2: the add goes through the agent record: the app database AND the old file when the database is ready, the old file alone when it is not; the answer says which (`saved`).
+    ['POST', /^\/named-agents$/, async (_, r) => ({ ...(await agentRecordsOwner(r).add(r.body)) })],
+    // TRIAD memory step 2: the real agent record for the Overview tab (name, template, status, created, chat count), read through the ONE access function; the old file answers, and says so, when the database is not ready.
+    ['GET', /^\/agent-records$/, async (_, r) => {
+      const records = agentRecordsOwner(r)
+      const asker = humanAsker(callerOf(r).person?.id)
+      if (!asker) throw authError(403, 'The agents list is for the owners of this app.', 'admin-only')
+      return records.list(asker)
+    }],
     [
       'POST',
       /^\/fast\/names$/,
@@ -12032,6 +12056,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
       clearInterval(staffConvergeTimer)
       clearInterval(voiceTimer)
       if (appDbTimer) clearInterval(appDbTimer)
+      if (appDbFirst) clearTimeout(appDbFirst)
       events.clear()
       // o13d4: settles once the last writes into the state folder are done; never rejects (a failed close was never thrown before either).
       return Promise.allSettled([crmClosed, fastStopped, previewStopped, convClosed, browserClosed, appDb?.close()]).then(() => undefined)

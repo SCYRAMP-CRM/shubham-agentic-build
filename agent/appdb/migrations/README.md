@@ -1,6 +1,6 @@
 # The app's own database: migrations, the runner, the backup and how to restore (TRIAD memory build, step 1)
 
-PostgreSQL 18 on the Server, localhost only. One database `shubham_agentic`, one role `shubham_agentic_app` (not a superuser). Nothing in the app writes to it yet (steps 2 to 12 do); step 1 is the tables, the rules and the plumbing.
+PostgreSQL 18 on the Server, localhost only. One database `shubham_agentic`, one role `shubham_agentic_app` (not a superuser). Step 1 made the tables, the rules and the plumbing; step 2 (the real agent record) is the first thing that writes to it.
 
 ## Where the hub finds it (one setting, one password)
 - `app-db.json` in the agentic state folder (`%LOCALAPPDATA%\shubham-agentic\agent\agentic\`): `{ "host", "port", "database", "role" }`, none secret. A missing file means `127.0.0.1`, `5432`, `shubham_agentic`, `shubham_agentic_app`. A key that is not one of those four (a typo, or a password put there by mistake) makes the file "not valid" and the status line says so. Moving the database to another PC is a change of this one file.
@@ -12,13 +12,21 @@ PostgreSQL 18 on the Server, localhost only. One database `shubham_agentic`, one
 | `0001_foundation.sql` | the one extension (pg_trgm), the typed permanent ids as database types (`agent_id`, `template_id`, `chat_id`, `turn_id`, `mem_id`, `rec_id`, `human_id`, `crm_id`, `typed_id`, `memory_owner_id`, `actor_id`), the `audience` type, the helper functions |
 | `0002_agents_chats_turns.sql` | `templates`, `agents`, `chats` (each has exactly one agent), `turns`, the view `agent_chat_counts` |
 | `0003_memory_records_edges.sql` | `entries`, `records` and `shapes`, the ONE `edges` table (and `links`, a view of it), `outbox`, `read_log`, `settings` |
+| `0004_agent_record.sql` | step 2, structure only: a template's purpose line, and `agents.name_key` (case and accents do not count: no two agents share a name), unique and kept by a trigger |
 
 - **Typed permanent ids.** Every id is `<kind>:<text>`; a column of one of these types refuses an id of another kind, and a trigger refuses to change an id once written.
-- **The audience.** Every row someone may read has an `audience` (`owners`, `humans`, `agents`, `chats`, `readers_of_owner`). An empty audience is read by nobody. The ONE access function is `agent/appdb/access.ts`; nothing calls it yet but its tests.
+- **The audience.** Every row someone may read has an `audience` (`owners`, `humans`, `agents`, `chats`, `readers_of_owner`). An empty audience is read by nobody. The ONE access function is `agent/appdb/access.ts`; since step 2 the agent record's list is read through it, and nothing else yet.
 - **The keyword index** is not a table: it is a generated `tsvector` column plus a GIN index on `entries`, `records` and `turns`, so it cannot drift from the text and needs no job. It is of two kinds on purpose. *Full text with the `simple` configuration*: whole words, no stemming, so it behaves the same for English, Hindi, Marathi and mixed text (there is no Hindi or Marathi stemmer in Postgres, and a wrong stemmer is worse than none). *Trigrams* (`pg_trgm`): partial words and typos in any script. Meaning-based search (vectors) is step 8.
 - **No vectors table and no vector column.** pgvector is not installed. Step 8 adds a numbered migration with the vectors table and the extension, after Shubham's OK for the download.
 - **Records without migrations.** `records.data` is any json object; the database itself computes `shape` (the md5 of the sorted field names and their json types) and counts it in `shapes`. A shape that repeats enough gets a typed view and indexes later; no data moves.
 - **One edges table.** Every link is a row of `edges` (`from_id`, `to_id`, `relation`, its own `audience`); `links` is only a view of the rows whose two ends are records.
+
+## Step 2: the real agent record (migration 0004 and agent/appdb/agents.ts)
+- **0004 is structure only**: `templates.purpose` (a purpose line, at most 200 characters) and `agents.name_key` (unique; case and accents do not count, the hub sets it with the page's own rule `foldName`, a plain insert gets the lower-case name). It makes no row.
+- **The import (once).** When the app database is READY (the password is set, it answers and every migration of the build is applied) the hub's timer reads `named-agents.json` and makes the one default template `template:default` (named "Agent") and one agent per name, id `agent:<the old uuid>`, time = the file's `addedAt`, in ONE transaction that ends by writing the setting `agents_import_done` (`{ at, imported, skipped }`). Run again, nothing changes. Afterwards a catch-up adds an agent that only the file has (added while the database was not ready); it never deletes and never re-enables. The log says counts only. **The old file is never changed by the import, and keeps being written by Add Agent**, so going back loses nothing.
+- **Add Agent** writes the database and the file in ONE transaction (the file is written last, before the commit); when the database is not ready it writes the file alone, and the answer says which (`saved`).
+- **Reading**: `GET /agentic/agent-records` (the owners', through the one access function). The chat count is ALL of an agent's chats and "running" is open or idle; chats are linked to agents in step 3, so it is 0 until then.
+- **Before the real data**: the import writes the first real rows, so it is held until both Postgres passwords are changed (Agent 14 N8). Applying 0004 (`migrate-cli.ts run`) only adds the two columns.
 
 ## Applying them (once, after review) and checking
 The hub never runs migrations by itself. A person runs:
