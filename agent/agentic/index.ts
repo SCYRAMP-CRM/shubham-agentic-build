@@ -262,6 +262,8 @@ import { createConversations, type Conversations, type ConvSession } from './con
 import { noMeaning, type Embedder } from './embedder.ts'
 import { createMemoryLayer, type MemoryLayer } from './memory-layer.ts'
 import { createMemoryDoor } from './memory-door.ts'
+import { createAppDbService, offStatus, type AppDbService, type AppDbServiceOptions } from '../appdb/service.ts'
+import { appDbPasswordProblem } from '../../shared/app-db.ts'
 import { createNotebooks, joinSections, SHARED_WHY } from './memory-notebook.ts'
 import { adminsAreOnlyTheOwner, chatIsShared, chatMemoryPerson, createMemoryPeople, feedFloors, noteFloors, ownProjects, quickMayUseMemory, unfedFloors, type QuickTalker } from './memory-people.ts'
 import { appendAt, createTail, markOf, NO_FILE, sameMark, settled, type FileMark } from './mirror.ts'
@@ -573,6 +575,13 @@ export interface AgenticOptions {
   memory?: { meaning?: boolean; start?: boolean; embedder?: Embedder; timers?: boolean; claudeArgs?: string[]; allowOthers?: boolean }
   /** F-332, TESTS ONLY (main.ts never sets it): a stand-in for the new standalone memory's network, its two small files and its timeout (memory-door.ts). */
   memoryDoorTest?: NonNullable<Parameters<typeof createMemoryDoor>[0]['test']>
+  /**
+   * TRIAD memory step 1: the app's own Postgres database (agent/appdb). main.ts sets it on the Server (the hub) only. Missing = this agent does not run it: a member PC, and every test but its own. With it, nothing is
+   * opened until the owner has typed the database's password (or the hub's environment has it): then one `select 1` a minute at most, and one pg_dump a day into backupDir.
+   */
+  appDb?: { backupDir: string }
+  /** TRIAD step 1, TESTS ONLY (main.ts never sets it): the package, the dump runner and the check's clock (appdb/service.ts). */
+  appDbTest?: AppDbServiceOptions['test']
   /** F-334, TESTS ONLY (main.ts never sets it): what reads the goal -> floor link file, so a test can count its reads. */
   goalFloorsTest?: { readText?: (file: string) => string | null }
   /** F-334 addendum, TESTS ONLY (main.ts never sets it): what reads the goal order file, so a test can count its reads. */
@@ -1257,6 +1266,12 @@ export function createAgentic(o: AgenticOptions): Agentic {
   const notebooks = createNotebooks({ dir: o.dir, floors: () => floors.list(), appOwnerId: SBSKRRT_OWNER.id, admins: () => o.auth?.admins() ?? [SBSKRRT_OWNER.id] })
   // F-332 step 1: the client of the NEW standalone memory (its door and its key file are in <dir>/memory-door.json; memory-door.ts). It is used from one place only: memoryDoorOwner below.
   const memoryDoor = createMemoryDoor({ dir: o.dir, admins: () => o.auth?.admins() ?? [SBSKRRT_OWNER.id], ownerId: SBSKRRT_OWNER.id, ...(log ? { log } : {}), ...(o.memoryDoorTest ? { test: o.memoryDoorTest } : {}) })
+  // TRIAD memory step 1: the app's OWN Postgres database (agent/appdb): one pool, one setting (app-db.json), the password in a sealed file or the hub's environment, a daily backup, a status line. Made only when main.ts
+  // asks (the Server); it opens NOTHING until a password exists. Nothing in this app reads or writes a table through it yet. It is used from one place only: appDbOwner below, and the timer under it.
+  const appDb: AppDbService | null = o.appDb ? createAppDbService({ dir: o.dir, backupDir: o.appDb.backupDir, useEnv: true, ...(log ? { log } : {}), ...(o.appDbTest ? { test: o.appDbTest } : {}) }) : null
+  // A tick every five minutes on the hub: the status (a real check at most once a minute) and, when the database is ready, the backup if a day has gone by. A member PC's agent never touches it.
+  const appDbTimer = appDb ? setInterval(() => { if (mode() !== 'member') void appDb.tick().catch(() => {}) }, 5 * 60_000) : null
+  appDbTimer?.unref()
   // F-056: the task list (the Tasks tab, and the chats' task tools), kept on the hub like the floors.
   // Behind TaskStore (tasks.ts): a hosted database can take its place without anything else changing.
   const tasks = createFileTaskStore(path.join(o.dir, 'tasks.json'))
@@ -6617,6 +6632,17 @@ export function createAgentic(o: AgenticOptions): Agentic {
     return memoryDoor
   }
   /**
+   * TRIAD memory step 1: the app's own Postgres database (agent/appdb), the first owner's page only, and THE ONLY place `appDb` is used by a route. In this order, before anything is read, made or connected: a chat's key
+   * is refused (an agent must not read the database's state or set its password), then every caller who is not a signed-in CRM person (humanOnly: the open app, a machine token, an expired cookie), then every
+   * administrator who is not the first owner by id (firstOwnerOnly: a second owner too). null: this PC does not run the database (a member PC, or no appDb option), and the page is told so in a sentence.
+   */
+  function appDbOwner(r: MountRequest): AppDbService | null {
+    if (r.headers['x-sad-chat-key'] !== undefined) throw authError(403, 'Only the owner\'s page may do this; not a chat tool.', 'not-yours')
+    humanOnly(r)
+    firstOwnerOnly(callerOf(r), `${r.method} ${AGENT_API_PREFIX}${AGENTIC_PREFIX}${r.rest}`)
+    return mode() === 'member' ? null : appDb
+  }
+  /**
    * F-334: the links of CRM goals to floors (goal-floors.ts), his page only. In this order, before the file is read: a chat's key and every caller who is not a signed-in CRM person are refused (humanOnly), then
    * every administrator who is not the first owner by id (firstOwnerOnly: a second owner too). The F-051 guard is not asked: the file holds goal ids and floor ids, never a word of a chat or of a goal, and the
    * route never calls the CRM.
@@ -9836,6 +9862,30 @@ export function createAgentic(o: AgenticOptions): Agentic {
       if (store.get().tasksToGoals !== was) log?.info(`chats put tasks in Goals: ${store.get().tasksToGoals ? 'on' : 'off'} (a chat gets it when it next starts)`)
       return store.answer()
     }],
+    // TRIAD memory step 1: the app's own Postgres database. GET = the status line and what is behind it (never the password); PUT = the owner types the password into Settings (kept in a sealed file, never shown again);
+    // DELETE = forget it. Each row first asks appDbOwner(r): no chat key, a signed-in person, the first owner.
+    ['GET', /^\/app-db$/, async (_, r) => {
+      const service = appDbOwner(r)
+      return service ? service.status() : offStatus()
+    }],
+    ['PUT', /^\/app-db\/password$/, async (_, r) => {
+      const service = appDbOwner(r)
+      if (!service) throw apiError(409, 'This PC does not run the app database; set its password on the Server.')
+      const body = r.body
+      if (!isObject(body) || Object.keys(body).length !== 1 || !('password' in body)) throw apiError(400, 'Send { password } and nothing else.')
+      const problem = appDbPasswordProblem(body.password)
+      if (problem) throw apiError(400, problem)
+      const status = await service.setPassword(body.password)
+      log?.info('app database: a password was saved')
+      return status
+    }],
+    ['DELETE', /^\/app-db\/password$/, async (_, r) => {
+      const service = appDbOwner(r)
+      if (!service) throw apiError(409, 'This PC does not run the app database.')
+      const status = await service.forgetPassword()
+      log?.info('app database: the saved password was removed')
+      return status
+    }],
     // F-374: the list of named agents ("Agents (Shubham)"): the owners' page lists them and adds one; the body's `name` is all that is read. Each row first asks namedAgentsOwner(r).
     ['GET', /^\/named-agents$/, (_, r) => ({ agents: namedAgentsOwner(r).list() })],
     ['POST', /^\/named-agents$/, (_, r) => ({ agent: namedAgentsOwner(r).add(r.body) })],
@@ -11981,9 +12031,10 @@ export function createAgentic(o: AgenticOptions): Agentic {
       clearInterval(toolsRefreshTimer)
       clearInterval(staffConvergeTimer)
       clearInterval(voiceTimer)
+      if (appDbTimer) clearInterval(appDbTimer)
       events.clear()
       // o13d4: settles once the last writes into the state folder are done; never rejects (a failed close was never thrown before either).
-      return Promise.allSettled([crmClosed, fastStopped, previewStopped, convClosed, browserClosed]).then(() => undefined)
+      return Promise.allSettled([crmClosed, fastStopped, previewStopped, convClosed, browserClosed, appDb?.close()]).then(() => undefined)
     },
   }
 }

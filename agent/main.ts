@@ -401,6 +401,8 @@ export async function startAgent(config: Config, log: Logger = rootLog, extras: 
     featureAccess,
     // F-297 (his order od8e2, "yes let ravis be on since start"): the one-time turning-on of Ravi's staff-send switch is the real app's, never a test's (agentic/index.ts seedStaffSend).
     staffSendSeed: true,
+    // TRIAD memory step 1: the app's own Postgres database and its daily backup (agent/appdb). It opens nothing until a password has been typed in Settings (or is in this program's environment), and a member PC never runs it.
+    appDb: { backupDir: path.join(paths.root, 'backups', 'pg') },
     defaultCodeDir: role === 'hub' && extras.devDir ? extras.devDir : undefined,
     claude: process.env.SAD_TEST_CLAUDE || undefined,
     projectsDir: testClaudeHome ? path.join(testClaudeHome, 'projects') : undefined,

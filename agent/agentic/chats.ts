@@ -465,7 +465,8 @@ export function findClaude(env: NodeJS.ProcessEnv = process.env): string | null 
 // What the agent's own environment must not pass on: it may itself have been started from a
 // Claude chat (or Christopher's), and a claude that inherits those thinks it is a child session.
 // F-134: nor a Codex login or key of the person's own: the Codex chats run on the CRM's login (CODEX_HOME is set for them below), and a stray OPENAI_API_KEY must not win over it.
-const DROP_ENV = /^(CLAUDECODE|CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_SESSION_ID|CLAUDE_CODE_CHILD_SESSION|CLAUDE_CODE_MESSAGING_.*|CLAUDE_PID|CLAUDE_CONFIG_DIR|COS_.*|MDV2_PORT|SAD_AGENTIC_.*|CODEX_HOME|CODEX_API_KEY|CODEX_ACCESS_TOKEN|OPENAI_API_KEY)$/i
+// TRIAD memory step 1 (Agent 14's F1): nor any SHUBHAM_AGENTIC_* variable: the app database's password may be given to the hub in SHUBHAM_AGENTIC_PG_PASSWORD, and no chat may inherit it.
+const DROP_ENV = /^(CLAUDECODE|CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_SESSION_ID|CLAUDE_CODE_CHILD_SESSION|CLAUDE_CODE_MESSAGING_.*|CLAUDE_PID|CLAUDE_CONFIG_DIR|COS_.*|MDV2_PORT|SAD_AGENTIC_.*|SHUBHAM_AGENTIC_.*|CODEX_HOME|CODEX_API_KEY|CODEX_ACCESS_TOKEN|OPENAI_API_KEY)$/i
 
 /** Order o7e6d: a staff chat refused at its start (staff-policy.ts); nothing was started. */
 const staffRefused = (message: string) => Object.assign(new Error(message), { status: 409, code: 'staff-policy' })

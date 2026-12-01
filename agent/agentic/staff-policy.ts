@@ -86,8 +86,9 @@ export const staffEnvOf = (policy: StaffPolicy): Readonly<Record<string, string>
  * What a staff chat's claude never inherits from the agent's environment: the app's own variables (SAD_*, a status line chain among them),
  * Claude Code's and its providers' switches, other tools' keys. The one Claude credential a chat may inherit stays, exactly as for every
  * other chat; the chat's own values (its key and URL, the usage values, the credential the pool picks, STAFF_ENV) are set after.
+ * TRIAD memory step 1 (Agent 14's F1): SHUBHAM_AGENTIC_ is the app's own prefix too (the app database's password variable): never inherited.
  */
-export const STAFF_DROP_ENV = /^(?!(?:CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)$)(?:SAD_|CLAUDE|ANTHROPIC_|OPENAI_|CODEX_|GH_TOKEN$|GITHUB_TOKEN$|NODE_OPTIONS$|AI_AGENT$)/i
+export const STAFF_DROP_ENV = /^(?!(?:CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)$)(?:SAD_|SHUBHAM_AGENTIC_|CLAUDE|ANTHROPIC_|OPENAI_|CODEX_|GH_TOKEN$|GITHUB_TOKEN$|NODE_OPTIONS$|AI_AGENT$)/i
 
 /**
  * A staff person's id as the CRM makes it: a UUID (agent/claude/crm.ts UUID: "The CRM's ids are UUIDs"), which this app keeps in lower case

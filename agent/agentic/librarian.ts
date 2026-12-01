@@ -148,7 +148,8 @@ export interface LibrarianRunOptions {
   claudeArgs?: string[]
 }
 
-const DROP_ENV = /^(CLAUDECODE|CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_SESSION_ID|CLAUDE_CODE_CHILD_SESSION|CLAUDE_CODE_MESSAGING_.*|CLAUDE_PID|CLAUDE_CONFIG_DIR|COS_.*|MDV2_PORT|SAD_.*)$/i
+// TRIAD memory step 1 (Agent 14's F1): nor the app's own SHUBHAM_AGENTIC_* variables (the app database's password): this claude (the librarian, the Assistant's fast host) is a model that runs tools too.
+const DROP_ENV = /^(CLAUDECODE|CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_SESSION_ID|CLAUDE_CODE_CHILD_SESSION|CLAUDE_CODE_MESSAGING_.*|CLAUDE_PID|CLAUDE_CONFIG_DIR|COS_.*|MDV2_PORT|SAD_.*|SHUBHAM_AGENTIC_.*)$/i
 
 /** The environment claude -p is given: this one, without what would make it think it is a child session, with the sign-in. */
 export function librarianEnv(from: NodeJS.ProcessEnv, token: string | null, credential: { name: string; value: string } | null = null): Record<string, string> {

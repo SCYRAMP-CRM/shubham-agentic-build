@@ -1,0 +1,39 @@
+# The app's own database: migrations, the runner, the backup and how to restore (TRIAD memory build, step 1)
+
+PostgreSQL 18 on the Server, localhost only. One database `shubham_agentic`, one role `shubham_agentic_app` (not a superuser). Nothing in the app writes to it yet (steps 2 to 12 do); step 1 is the tables, the rules and the plumbing.
+
+## Where the hub finds it (one setting, one password)
+- `app-db.json` in the agentic state folder (`%LOCALAPPDATA%\shubham-agentic\agent\agentic\`): `{ "host", "port", "database", "role" }`, none secret. A missing file means `127.0.0.1`, `5432`, `shubham_agentic`, `shubham_agentic_app`. A key that is not one of those four (a typo, or a password put there by mistake) makes the file "not valid" and the status line says so. Moving the database to another PC is a change of this one file.
+- The password is read from `app-db.pass` in the same folder (written only by the "Database password" field in Settings > Security, mode 0600 and locked to this Windows user), else from the environment variable `SHUBHAM_AGENTIC_PG_PASSWORD` (the hub and the runner only). It is never logged, never in an answer or an error, never on a command line.
+
+## The files
+| file | what |
+|---|---|
+| `0001_foundation.sql` | the one extension (pg_trgm), the typed permanent ids as database types (`agent_id`, `template_id`, `chat_id`, `turn_id`, `mem_id`, `rec_id`, `human_id`, `crm_id`, `typed_id`, `memory_owner_id`, `actor_id`), the `audience` type, the helper functions |
+| `0002_agents_chats_turns.sql` | `templates`, `agents`, `chats` (each has exactly one agent), `turns`, the view `agent_chat_counts` |
+| `0003_memory_records_edges.sql` | `entries`, `records` and `shapes`, the ONE `edges` table (and `links`, a view of it), `outbox`, `read_log`, `settings` |
+
+- **Typed permanent ids.** Every id is `<kind>:<text>`; a column of one of these types refuses an id of another kind, and a trigger refuses to change an id once written.
+- **The audience.** Every row someone may read has an `audience` (`owners`, `humans`, `agents`, `chats`, `readers_of_owner`). An empty audience is read by nobody. The ONE access function is `agent/appdb/access.ts`; nothing calls it yet but its tests.
+- **The keyword index** is not a table: it is a generated `tsvector` column plus a GIN index on `entries`, `records` and `turns`, so it cannot drift from the text and needs no job. It is of two kinds on purpose. *Full text with the `simple` configuration*: whole words, no stemming, so it behaves the same for English, Hindi, Marathi and mixed text (there is no Hindi or Marathi stemmer in Postgres, and a wrong stemmer is worse than none). *Trigrams* (`pg_trgm`): partial words and typos in any script. Meaning-based search (vectors) is step 8.
+- **No vectors table and no vector column.** pgvector is not installed. Step 8 adds a numbered migration with the vectors table and the extension, after Shubham's OK for the download.
+- **Records without migrations.** `records.data` is any json object; the database itself computes `shape` (the md5 of the sorted field names and their json types) and counts it in `shapes`. A shape that repeats enough gets a typed view and indexes later; no data moves.
+- **One edges table.** Every link is a row of `edges` (`from_id`, `to_id`, `relation`, its own `audience`); `links` is only a view of the rows whose two ends are records.
+
+## Applying them (once, after review) and checking
+The hub never runs migrations by itself. A person runs:
+
+    node agent/appdb/migrate-cli.ts status      (reads only: applied, waiting, changed)
+    node agent/appdb/migrate-cli.ts run         (applies what waits, in order, each file in ONE transaction)
+
+with the password in a process variable for that one command (PowerShell: `$env:SHUBHAM_AGENTIC_PG_PASSWORD = '...'`, run, then `Remove-Item Env:SHUBHAM_AGENTIC_PG_PASSWORD`). The runner records each file with a checksum in `schema_migrations`; running it again does nothing; a file that was edited after it ran, or a database that has a migration this build does not have, is an error and nothing more is applied. To change the database, add a new numbered file; never edit one that has run.
+
+## Backup (run by the hub) and restore
+Once a day, when the database is ready, the hub runs `pg_dump -Fc` for this database into `%LOCALAPPDATA%\shubham-agentic\backups\pg\shubham_agentic-YYYYMMDD-HHMMSS.dump` (a folder only this user can read), keeps the newest 7, and shows the time of the newest in Settings. The password goes to `pg_dump` in its own environment (`PGPASSWORD`) only.
+
+To restore, always into a NEW empty database, never over the live one:
+
+    createdb -h 127.0.0.1 -p 5432 -U postgres -O <role> restored_check
+    pg_restore --no-owner --no-privileges -h 127.0.0.1 -p 5432 -U <role> -d restored_check "<file>.dump"
+
+(`createdb` is run by the Server's administrator login `postgres`, because the app's role may not create databases; `-O <role>` hands the new database to the app's role, and the restore then runs as that role, as the migrations do. `pg_restore` and `createdb` are in `C:\Program Files\PostgreSQL\18\bin`; give each password when asked.) Look at it (`psql -d restored_check -c "\dt"`), and only then point `app-db.json`'s `database` at it, or copy what you need. These two commands are run against a scratch database by `agent/appdb/appdb-backup.test.ts` on every test run (with the scratch administrator in place of `postgres`).

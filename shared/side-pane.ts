@@ -33,3 +33,76 @@ export function pinWords(agentName: string, inView: boolean): { label: string; t
     ? { label: `Unpin ${agentName} from the Assistant`, title: 'Unpin from the Assistant' }
     : { label: `Open ${agentName} in the Assistant`, title: 'Pin to the Assistant' }
 }
+
+// F-398 (Shubham, 30 Nov and 1 Dec 2026: "now some more features to implemnt is having the abiliy tto pin multiple leads of multiple floors in the assitant", "When will we have ability to pin multiple chats in the assistant"): SEVERAL chats can
+// be pinned into the pane at once. The pane still shows ONE chat at a time (the Assistant, or the ACTIVE pin); the switcher says which. With one pin everything is as it was: the same words, the same keys. The pure rules:
+
+/** The most chats pinned at once. */
+export const MAX_PINS = 8
+/** What the pin button says when a ninth chat is pinned: plain words, and nothing changes. */
+export const PIN_FULL_MESSAGE = `You can pin up to ${MAX_PINS} chats in the Assistant. Unpin one first.`
+
+/**
+ * What this browser kept: the LIST of pinned ids (a JSON array, the order they were pinned) and the ACTIVE pin (the one key the single pin always had, so an older build still reads it). An old browser has only the active
+ * one: it becomes the first pin. Junk, doubles and ids over the cap are dropped; the active pin is always one of the pins (else the first one); no pins = nothing pinned.
+ */
+export function parsePins(rawList: unknown, rawActive: unknown): { pins: string[]; active: string | null } {
+  let pins: string[] = []
+  if (typeof rawList === 'string') {
+    try {
+      const list: unknown = JSON.parse(rawList)
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          const id = parsePinnedId(item)
+          if (id !== null && !pins.includes(id) && pins.length < MAX_PINS) pins.push(id)
+        }
+      }
+    } catch {
+      pins = []
+    }
+  }
+  const old = parsePinnedId(rawActive)
+  if (pins.length === 0 && old !== null) pins = [old]
+  const active = old !== null && pins.includes(old) ? old : (pins[0] ?? null)
+  return { pins, active }
+}
+
+/** Pins one more chat (at the end). Already pinned: nothing changes (the caller shows it). Eight already: refused, nothing changes. */
+export function pinTo(pins: readonly string[], id: string): { pins: string[]; added: boolean; full: boolean } {
+  if (pins.includes(id)) return { pins: [...pins], added: false, full: false }
+  if (pins.length >= MAX_PINS) return { pins: [...pins], added: false, full: true }
+  return { pins: [...pins, id], added: true, full: false }
+}
+
+/**
+ * Takes one pin out. Not pinned: nothing changes. The active one taken out: the pin that follows it becomes the active one (the last pin when it was the last); another taken out: the active one stays. None left: no active pin
+ * (the pane shows the Assistant).
+ */
+export function unpinFrom(pins: readonly string[], active: string | null, id: string): { pins: string[]; active: string | null } {
+  const at = pins.indexOf(id)
+  if (at < 0) return { pins: [...pins], active }
+  const rest = pins.filter(p => p !== id)
+  if (id !== active) return { pins: rest, active: active !== null && rest.includes(active) ? active : (rest[0] ?? null) }
+  return { pins: rest, active: rest[at] ?? rest[rest.length - 1] ?? null }
+}
+
+/**
+ * Who a pin is, in words (never only "Lead": the floor comes first). `label` is the one-pin switcher's text as it always was ("Floor · Agent"); `slash` is the select's ("Floor / Agent", the way the chat select's sheet
+ * says it). While the agent cannot be found (the floors are still loading, or it was removed) both say "Pinned chat".
+ */
+export function pinNames(floor: string | null, agent: string | null): { label: string; slash: string; full: string } {
+  if (floor === null || agent === null) return { label: 'Pinned chat', slash: 'Pinned chat', full: 'the pinned chat' }
+  return { label: `${floor} · ${agent}`, slash: `${floor} / ${agent}`, full: `${floor} · ${agent}` }
+}
+
+/** What a pin whose agent cannot be found says about itself: still loading, not reachable just now, or gone. */
+export const missingPinState = (loaded: boolean, down: boolean): string => (down ? "Can't be reached just now. It comes back by itself." : loaded ? 'Not here any more (the agent was removed).' : 'Opening...')
+
+/** The line over the select's list: how many are pinned, and what to do. */
+export const pinsHint = (count: number): string => (count >= MAX_PINS ? `${count} of ${MAX_PINS} pinned. Unpin one to pin another.` : `${count} of ${MAX_PINS} pinned. Pick one to show it.`)
+
+/** The select's keys on a row: Delete and Backspace take that pin out. */
+export const isUnpinKey = (key: string): boolean => key === 'Delete' || key === 'Backspace'
+
+/** The row to give the keyboard to after a pin was taken out of the list: the one that moved up into its place, else the last; null when none is left. */
+export const rowAfterRemoval = (count: number, removedAt: number): number | null => (count <= 0 ? null : Math.min(removedAt, count - 1))
