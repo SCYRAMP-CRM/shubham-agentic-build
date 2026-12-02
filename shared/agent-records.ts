@@ -17,8 +17,8 @@ export interface AgentTemplateRef {
 }
 
 /**
- * How many chats the agent has: ALL of them, running or stopped (`total`), and how many of those are running now (`running`: a chat that is open or idle; a closed one is stopped). Chats are linked to agents in the
- * NEXT step (step 3): until then every agent has 0 and `AgentRecordsAnswer.chatsLinked` is false.
+ * How many chats are linked to the agent: ALL of them, running or stopped (`total`), and how many of those are running now (`running`: live on the hub, whether working, asking a question or idle; one that is
+ * stopped or no longer there is not). A chat is linked by an owner's act (step 3); `running` is the hub's live state at the time of the request and is never stored.
  */
 export interface AgentChatCount {
   total: number
@@ -41,7 +41,7 @@ export interface AgentRecordsAnswer {
   source: AgentSource
   /** null when `source` is 'database'. */
   fileWhy: AgentFileWhy | null
-  /** false until chats are mapped to agents (step 3): the page then says plainly that chats are linked in the next step. */
+  /** Step 3: true when the answer comes from the app database (chats are linked to agents there, by an owner's act, and `chats` of each agent is the real count); false when the old file answered (it knows no chats). */
   chatsLinked: boolean
   /** In the order they were added. */
   agents: AgentRecord[]
@@ -55,15 +55,12 @@ export interface AddAgentAnswer {
   saved: AgentSaved
 }
 
-/** Chats are linked to agents in step 3. The Server answers this constant until then; step 3 changes it where the chats are mapped. */
-export const CHATS_LINKED = false
-
 export const AGENT_RECORDS_WORDS = {
   /** The line under the Overview when the old file answered. */
   fromFile: 'from the file (database not ready)',
   fromDatabase: 'from the app database',
-  /** In place of the chat count while chats are not linked yet. */
-  chatsNotLinked: 'chats are linked in the next step',
+  /** In place of the chat count while the old file answers (chats are linked in the app database). */
+  chatsNotLinked: 'chats are linked when the app database is ready',
   /** The line in the Add Agent dialog: which one it used. */
   savedDatabase: 'Saved in the app database (and in the old file too).',
   savedFile: 'Saved in the old file only: the app database is not ready.',

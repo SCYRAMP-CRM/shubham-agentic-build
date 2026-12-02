@@ -2,7 +2,7 @@ import { AGENTS_MAX, foldName, type NamedAgent } from '../../shared/named-agents
 import type { Sql } from './pool.ts'
 
 // TRIAD memory step 2 (the real agent record): the tables of agents and templates (0002, 0004) read and written for the hub, in ONE module. Three things are done here and nothing else:
-//   - listAgentRows: the agents with their template and how many chats each has (ALL of them, and how many of those are running);
+//   - listAgentRows: the agents with their template and how many chats are LINKED to each (chat-links.ts, step 3: a chat is linked by an owner's act; which of them run NOW is the hub's to say, never stored);
 //   - addAgentRow: ONE transaction that makes the agent (and the default template, if it is not there yet) and, as the LAST step before it commits, lets the caller write the old file: if the file fails, nothing was
 //     saved; if the commit fails afterwards, the caller takes the file's entry out again (agent/agentic/agent-records.ts);
 //   - syncFromFile: the one-time IMPORT of the names in named-agents.json (the setting `agents_import_done` says it was done), and afterwards a small catch-up that adds an agent which only the old file got (it was added
@@ -25,7 +25,6 @@ export interface AgentDbRow {
   status: 'active' | 'disabled'
   createdAt: string
   chatsTotal: number
-  chatsRunning: number
 }
 
 const iso = (v: unknown): string => {
@@ -40,15 +39,13 @@ const toRow = (r: Record<string, unknown>): AgentDbRow => ({
   status: r.status === 'disabled' ? 'disabled' : 'active',
   createdAt: iso(r.created_at),
   chatsTotal: Number(r.chats_total ?? 0),
-  chatsRunning: Number(r.chats_running ?? 0),
 })
 
-/** The agents in the order they were made, each with its template and its chats: every chat counts, and a chat that is open or idle is running (a closed one is stopped). */
+/** The agents in the order they were made, each with its template and how many chats are linked to it (every linked chat counts; which of them are running is the hub's live state, asked at each request, never stored). */
 export async function listAgentRows(sql: Sql): Promise<AgentDbRow[]> {
   const rows = await sql`
     select a.id, a.name, a.template_id, t.name as template_name, a.status, a.created_at,
-           count(c.id)::int as chats_total,
-           (count(c.id) filter (where c.state in ('open', 'idle')))::int as chats_running
+           count(c.id)::int as chats_total
       from agents a
       left join templates t on t.id = a.template_id
       left join chats c on c.agent_id = a.id
@@ -94,7 +91,7 @@ export async function addAgentRow(sql: Sql, agent: NamedAgent, o: { beforeCommit
       values (${`agent:${agent.id}`}, ${agent.name}, ${key}, ${DEFAULT_TEMPLATE.id}, 'active', ${at}::timestamptz)`
     o.beforeCommit()
     const [made] = await tx`
-      select a.id, a.name, a.template_id, t.name as template_name, a.status, a.created_at, 0 as chats_total, 0 as chats_running
+      select a.id, a.name, a.template_id, t.name as template_name, a.status, a.created_at, 0 as chats_total
         from agents a left join templates t on t.id = a.template_id where a.id = ${`agent:${agent.id}`}`
     return { ok: true, agent: toRow(made) }
   })

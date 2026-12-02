@@ -120,6 +120,11 @@ export const POLICY: readonly [string, RegExp, Rule][] = [
   ['POST', /^\/named-agents$/, OWNER],
   // TRIAD memory step 2: the agent record for the Overview tab, the owners' only (the route asks for a signed-in administrator, then reads through the one access function).
   ['GET', /^\/agent-records$/, OWNER],
+  // TRIAD memory step 3 (the chats view): the chats still to be linked, one agent's chats, and linking or unlinking one chat: the owners' only, each route asking for a signed-in administrator first.
+  ['GET', /^\/agent-records\/linkable-chats$/, OWNER],
+  ['GET', /^\/agent-records\/([^/]+)\/chats$/, OWNER],
+  ['POST', /^\/agent-records\/([^/]+)\/chats\/link$/, OWNER],
+  ['POST', /^\/agent-records\/([^/]+)\/chats\/unlink$/, OWNER],
   ['GET', /^\/heartbeat$/, OWNER],
   ['POST', /^\/heartbeat\/morning$/, OWNER],
   ['PATCH', /^\/heartbeat$/, OWNER],

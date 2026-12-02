@@ -28,6 +28,11 @@ PostgreSQL 18 on the Server, localhost only. One database `shubham_agentic`, one
 - **Reading**: `GET /agentic/agent-records` (the owners', through the one access function). The chat count is ALL of an agent's chats and "running" is open or idle; chats are linked to agents in step 3, so it is 0 until then.
 - **Before the real data**: the import writes the first real rows, so it is held until both Postgres passwords are changed (Agent 14 N8). Applying 0004 (`migrate-cli.ts run`) only adds the two columns.
 
+## Step 3: the chats view (no new migration: agent/appdb/chat-links.ts over the `chats` table of 0002)
+- **A chat is linked to an agent by an owner's act**, one chat at a time (no bulk mapping, nothing links itself): one row of `chats` (its primary key is the chat's id, so a chat has exactly ONE agent). The row keeps only what is stable: `id` = `chat:<the hub's id of the chat, its floor agent's id>`, `agent_id`, `floor` (the floor's name when it was linked, shown if the chat is gone) and `created_at` (when it was linked; a move starts it again). The columns `state` and `pc` are never read or written: **a chat's live state (running, asking, idle, stopped; where; when it last did something) is asked from the hub at each request and never stored.**
+- Link, move (only when asked: `move: true`) and unlink are ONE transaction each under the same lock as the rest of the agent record. A chat with remembered turns (step 6) is never moved or unlinked. Unlinking takes only the link; the hub's chat is untouched; a chat the hub no longer has stays listed as "gone" until an owner unlinks it.
+- **Reading**: `GET /agentic/agent-records/<agent id>/chats` (the agent's chats merged with the live state), `GET /agentic/agent-records/linkable-chats` (every floor chat not linked yet, grouped by floor), and the Overview's count in `GET /agentic/agent-records` (`chats: { total, running }`: total = linked chats, running = those the hub says are live now). Writes: `POST .../chats/link { chat, move? }` and `POST .../chats/unlink { chat }`. All the owners' only; reads through the one access function.
+
 ## Applying them (once, after review) and checking
 The hub never runs migrations by itself. A person runs:
 

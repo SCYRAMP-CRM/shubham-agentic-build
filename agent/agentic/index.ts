@@ -184,7 +184,7 @@ import { createAssistantSettings, goalsPageCall } from './assistant-settings.ts'
 import { createQuickSettings } from './quick-settings.ts'
 import { createChatSettings } from './chat-settings.ts'
 import { createNamedAgents, type NamedAgentsStore } from './named-agents.ts'
-import { createAgentRecords, humanAsker, hubRules, type AgentRecords } from './agent-records.ts'
+import { createAgentRecords, humanAsker, hubRules, type AgentRecords, type HubChat, type HubSnapshot } from './agent-records.ts'
 import { createGoalAddCap, GOAL_ADD_ALL_CAP_WORDS, GOAL_ADD_CAP_WORDS, GOAL_ADD_OTHER_PERSON_WORDS } from './goal-add-cap.ts'
 import { createQuickForwarding } from './quick-forwarding.ts'
 import { quickUntappedSender } from '../../shared/quick-forwarding.ts'
@@ -1272,7 +1272,36 @@ export function createAgentic(o: AgenticOptions): Agentic {
   const appDb: AppDbService | null = o.appDb ? createAppDbService({ dir: o.dir, backupDir: o.appDb.backupDir, useEnv: true, ...(log ? { log } : {}), ...(o.appDbTest ? { test: o.appDbTest } : {}) }) : null
   // A tick every five minutes on the hub: the status (a real check at most once a minute) and, when the database is ready, the backup if a day has gone by. A member PC's agent never touches it.
   // TRIAD memory step 2: the agent record. The one-time import of named-agents.json and the catch-up run from the SAME tick (and once soon after the hub starts), only when the database is ready.
-  const agentRecords: AgentRecords = createAgentRecords({ appDb: () => (mode() === 'member' ? null : appDb), file: namedAgents, rules: () => hubRules(() => o.auth?.admins() ?? [SBSKRRT_OWNER.id]), ...(log ? { log } : {}) })
+  // TRIAD memory step 3 (the chats view): the hub's chats and where each one runs NOW, made at each request (never kept): every floor chat but PC Control's own, named chat:<the floor agent's id>; a chat is live when the hub
+  // says its session runs on one of its PCs (whereAll), else stopped (and lastAll says where and when it ran last). The activity of a chat on THIS PC comes from its terminal pool; of one on another PC, nothing.
+  const hubSnapshot = (): HubSnapshot => {
+    const where = whereAll()
+    const last = lastAll()
+    const sessions = new Map<HubChat, string | null>()
+    const hubChats: HubChat[] = []
+    for (const f of floors.list()) {
+      if (isPcControl(f)) continue
+      for (const a of f.agents) {
+        const c: HubChat = { id: `chat:${a.id}`, name: a.name, floorId: f.id, floorName: f.name }
+        sessions.set(c, a.sessionId)
+        hubChats.push(c)
+      }
+    }
+    return {
+      chats: hubChats,
+      live: c => {
+        const sid = sessions.get(c) ?? null
+        const w = sid ? where[sid] : undefined
+        if (sid && w) {
+          const act = w.id === self().id ? chats.activity(sid)?.lastActiveAt : undefined
+          return { state: w.state, pc: w.name, lastActivityAt: act ? new Date(act).toISOString() : null }
+        }
+        const l = sid ? last[sid] : undefined
+        return { state: 'stopped', pc: l?.pc ?? null, lastActivityAt: l?.at ?? null }
+      },
+    }
+  }
+  const agentRecords: AgentRecords = createAgentRecords({ appDb: () => (mode() === 'member' ? null : appDb), file: namedAgents, rules: () => hubRules(() => o.auth?.admins() ?? [SBSKRRT_OWNER.id]), hub: hubSnapshot, ...(log ? { log } : {}) })
   const appDbTick = () => { if (mode() !== 'member') void appDb?.tick().then(() => agentRecords.sync()).catch(() => {}) }
   const appDbTimer = appDb ? setInterval(appDbTick, 5 * 60_000) : null
   appDbTimer?.unref()
@@ -6508,6 +6537,13 @@ export function createAgentic(o: AgenticOptions): Agentic {
     agentsPageOwner(r)
     return agentRecords
   }
+  /** TRIAD memory step 3: the guard of the chat-link routes, and who is asking: the agent record and the signed-in owner as the one access function knows them. A caller with no usable person id is refused. */
+  function agentRecordsAsker(r: MountRequest): { records: AgentRecords; asker: NonNullable<ReturnType<typeof humanAsker>> } {
+    const records = agentRecordsOwner(r)
+    const asker = humanAsker(callerOf(r).person?.id)
+    if (!asker) throw authError(403, 'The agents list is for the owners of this app.', 'admin-only')
+    return { records, asker }
+  }
   function agentsPageOwner(r: MountRequest): void {
     if (r.headers['x-sad-chat-key'] !== undefined) throw authError(403, 'Only the owner\'s page may do this; not a chat tool.', 'not-yours')
     humanOnly(r)
@@ -9912,6 +9948,24 @@ export function createAgentic(o: AgenticOptions): Agentic {
       const asker = humanAsker(callerOf(r).person?.id)
       if (!asker) throw authError(403, 'The agents list is for the owners of this app.', 'admin-only')
       return records.list(asker)
+    }],
+    // TRIAD memory step 3 (the chats view): the chats not linked to any agent yet (for "Link a chat"), one agent's chats merged with the hub's live state, and the owner's act of linking or unlinking ONE chat. Each row
+    // first asks agentRecordsAsker(r): no chat key, a signed-in person, an administrator. The bodies are exactly { chat } (and, for a link, an optional move: boolean).
+    ['GET', /^\/agent-records\/linkable-chats$/, async (_, r) => {
+      const { records, asker } = agentRecordsAsker(r)
+      return records.linkable(asker)
+    }],
+    ['GET', /^\/agent-records\/([^/]+)\/chats$/, async ([agentId], r) => {
+      const { records, asker } = agentRecordsAsker(r)
+      return records.chatsOf(asker, agentId)
+    }],
+    ['POST', /^\/agent-records\/([^/]+)\/chats\/link$/, async ([agentId], r) => {
+      const { records, asker } = agentRecordsAsker(r)
+      return records.link(asker, agentId, r.body)
+    }],
+    ['POST', /^\/agent-records\/([^/]+)\/chats\/unlink$/, async ([agentId], r) => {
+      const { records, asker } = agentRecordsAsker(r)
+      return records.unlink(asker, agentId, r.body)
     }],
     [
       'POST',
