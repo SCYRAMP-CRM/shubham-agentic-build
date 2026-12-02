@@ -121,10 +121,9 @@ export const POLICY: readonly [string, RegExp, Rule][] = [
   // TRIAD memory step 2: the agent record for the Overview tab, the owners' only (the route asks for a signed-in administrator, then reads through the one access function).
   ['GET', /^\/agent-records$/, OWNER],
   // TRIAD memory step 4 (every new chat first asks for an agent): what a person may choose and the retry of a link (ANY signed-in person; each route asks for a signed-in person first, a chat's key refused, and what is
-  // read or linked is decided by the one access function), and the owner's switch (the first owner, by id).
+  // read or linked is decided by the one access function). (Order o0a22: the owner's switch is gone.)
   ['GET', /^\/agent-records\/ask$/, SIGNED],
   ['POST', /^\/agent-records\/ask\/link$/, SIGNED],
-  ['PUT', /^\/agent-records\/ask-setting$/, OWNER],
   // TRIAD memory step 3 (the chats view): the chats still to be linked, one agent's chats, and linking or unlinking one chat: the owners' only, each route asking for a signed-in administrator first.
   ['GET', /^\/agent-records\/linkable-chats$/, OWNER],
   ['GET', /^\/agent-records\/([^/]+)\/chats$/, OWNER],

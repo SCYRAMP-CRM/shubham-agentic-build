@@ -63,9 +63,9 @@ export interface AskAgent {
 
 /** GET /agentic/agent-records/ask: what the "Which agent?" step shows THIS person. */
 export interface AskChoicesAnswer {
-  /** The setting "Ask for an agent when starting a chat" (default on). When false the step is not shown and the key is ignored. */
+  /** Always true since order o0a22: the step is compulsory on the Agentic Platform (Shubham) page and there is no switch for it. Kept in the answer so that an older page, which shows the step only when this is true, keeps working. */
   enabled: boolean
-  /** false: the saved choice could not be read, so the old way (no step) is in force until an owner chooses again. */
+  /** Always true since order o0a22 (there is no saved choice to read). Kept for the same reason. */
   settingReadable: boolean
   source: AgentSource
   /** The app database can take a link now. false: a chat made now is "not linked yet" (the step may say so); `agents` is then empty. */
@@ -107,6 +107,8 @@ export const AGENT_ASK_ERRORS = {
   'agent-ask-linked-elsewhere': [409, 'That chat already has an agent. An owner changes it from the agent\'s Chats tab.'],
   'agent-ask-has-turns': [409, 'That chat has remembered turns, so it stays with its agent.'],
   'agent-ask-db': [503, 'The app database is not ready, so the chat has no agent yet.'],
+  // Order o0a22 (the agent is compulsory on the Agentic Platform (Shubham) page): a create on a floor made there that carries no `ask` is refused, before anything is made.
+  'agent-required': [400, 'Choose an agent first: a chat on the Agentic Platform (Shubham) page always has one.'],
 } as const
 export type AgentAskErrorCode = keyof typeof AGENT_ASK_ERRORS
 
@@ -120,8 +122,6 @@ export const AGENT_ASK_WORDS = {
   linked: 'The chat is an instance of this agent.',
   notLinked: 'The chat was made, but it has no agent yet. Link it again.',
   retry: 'Link it again',
-  setting: 'Ask for an agent when starting a chat',
-  settingHelp: 'On: a new chat first asks which agent it is an instance of (your own Assistant if you choose none). Off: chats start exactly as before.',
 } as const
 
 /** The line to show for what a create answered (empty for off / existing: nothing to say). */

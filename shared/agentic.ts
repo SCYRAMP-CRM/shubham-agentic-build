@@ -9,6 +9,7 @@ import type { OpenCodeProvider } from './opencode.ts'
 import type { AgentEngine, CodexEffort } from './codex.ts'
 import type { ExecutionIdentity, ExecutionProfile, ExecutionSnapshot } from './chat-execution.ts'
 import type { AgentTemplate } from './agent-template.ts'
+import type { FloorPlatform } from './floor-platform.ts'
 
 export const AGENTIC_PREFIX = '/agentic'
 
@@ -192,6 +193,11 @@ export interface Floor {
   local?: boolean
   /** F-118: who made the floor (a floor with nothing visible to a person is hidden from them, unless they made it). */
   createdBy?: ChatOwner | null
+  /**
+   * Order oec00 / odf98 (F-402): the page this floor belongs to (shared/floor-platform.ts). Set once, when the floor is made on the Agentic Platform (Shubham) page; absent on every floor that exists today and on every floor
+   * made any other way, which are the Old page's. It only says which page lists the floor: who may see it is decided as always.
+   */
+  platform?: FloorPlatform
   /**
    * F-231 row 6: computed per connection (shared/auth.ts scopeFloors), never stored. True for a person who does not manage the floor (not an administrator, not the one who made it): its `codeDir`, `folders` and `createdBy`
    * are then blanked, and the page says the folder is its owner's rather than showing an empty box. Absent for everyone who sees them.

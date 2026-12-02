@@ -186,7 +186,6 @@ import { createChatSettings } from './chat-settings.ts'
 import { createNamedAgents, type NamedAgentsStore } from './named-agents.ts'
 import { createAgentRecords, humanAsker, hubRules, type AgentRecords, type HubChat, type HubSnapshot } from './agent-records.ts'
 import { askError, createAgentAsk, type AskChat, type AskPerson } from './agent-ask.ts'
-import { createAgentAskSetting } from './agent-ask-settings.ts'
 import { parseAsk, type AgentAskAnswer } from '../../shared/agent-ask.ts'
 import { createGoalAddCap, GOAL_ADD_ALL_CAP_WORDS, GOAL_ADD_CAP_WORDS, GOAL_ADD_OTHER_PERSON_WORDS } from './goal-add-cap.ts'
 import { createQuickForwarding } from './quick-forwarding.ts'
@@ -203,6 +202,7 @@ import { SBSKRRT_ID, type ChatOwner, type ChatShare } from '../../shared/auth.ts
 import type { FeatureAccess } from '../auth/feature-access.ts'
 import type { Auth } from '../auth/index.ts'
 import { authError, OPEN, type Caller } from '../auth/types.ts'
+import { FLOOR_PLATFORM_WORDS, parseNewFloorPlatform, readFloorPlatform } from '../../shared/floor-platform.ts'
 import { GOALS_CRM_PATH, routeRule } from '../../shared/access.ts'
 import { createAccess, policyKey, ruleOf, SBSKRRT_OWNER, type Need, type Rule } from './access.ts'
 import { PERSON_DOOR_REFUSED, personChartTouches, personDoorOf, personSocketOf } from './person-assistant-doors.ts'
@@ -1214,7 +1214,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
     // checks mode() first and keeps the old loop there).
     rows: () => mode() === 'member' ? [] : [...(pickFloors().rows?.() ?? []), ...(controlFloors.store.rows?.() ?? [])],
     get: id => storeFor(id).get(id) ?? (mode() === 'member' ? replica.floors.find(f => f.id === id && isPcControl(f)) ?? null : null),
-    create: (name, as) => pickFloors().create(name, as),
+    create: (name, as, platform) => pickFloors().create(name, as, platform),
     validatePatch: (id, p, as) => storeFor(id).validatePatch(id, p, as),
     setOpenCodeSession: (f, a, n) => storeFor(f).setOpenCodeSession(f, a, n),
     patch: (id, p, as) => storeFor(id).patch(id, p, as),
@@ -1305,11 +1305,10 @@ export function createAgentic(o: AgenticOptions): Agentic {
     }
   }
   const agentRecords: AgentRecords = createAgentRecords({ appDb: () => (mode() === 'member' ? null : appDb), file: namedAgents, rules: () => hubRules(() => o.auth?.admins() ?? [SBSKRRT_OWNER.id]), hub: hubSnapshot, ...(log ? { log } : {}) })
-  // TRIAD memory step 4 (every new chat first asks for an agent, F-396): the owner's choice "Ask for an agent when starting a chat" (agent-ask.json, default ON), and what the four create routes do with their optional
-  // `ask` key (agent-ask.ts). Used from three places only: agentAskPerson / askedCreate below and the three /agent-records/ask routes.
-  const agentAskSetting = createAgentAskSetting(path.join(o.dir, 'agent-ask.json'))
-  if (agentAskSetting.unreadable()) log?.warn('ask for an agent when starting a chat: the saved choice (agent-ask.json) could not be read; chats start the old way (no step, no link) until an owner chooses again')
-  const agentAsk = createAgentAsk({ appDb: () => (mode() === 'member' ? null : appDb), rules: () => hubRules(() => o.auth?.admins() ?? [SBSKRRT_OWNER.id]), setting: agentAskSetting, ...(log ? { log } : {}) })
+  // TRIAD memory step 4 (every new chat first asks for an agent, F-396): what the four create routes do with their optional `ask` key (agent-ask.ts). Order o0a22 (2 Dec 2026): the owner's switch "Ask for an agent when starting a
+  // chat" (agent-ask.json) is GONE, so nothing can turn the step off; on a floor made on the Agentic Platform (Shubham) page a create with no `ask` is refused (askedCreate). Used from three places only: agentAskPerson / askedCreate
+  // below and the two /agent-records/ask routes.
+  const agentAsk = createAgentAsk({ appDb: () => (mode() === 'member' ? null : appDb), rules: () => hubRules(() => o.auth?.admins() ?? [SBSKRRT_OWNER.id]), ...(log ? { log } : {}) })
   const appDbTick = () => { if (mode() !== 'member') void appDb?.tick().then(() => agentRecords.sync()).catch(() => {}) }
   const appDbTimer = appDb ? setInterval(appDbTick, 5 * 60_000) : null
   appDbTimer?.unref()
@@ -6568,12 +6567,18 @@ export function createAgentic(o: AgenticOptions): Agentic {
     chatOf: (made: T) => { floor: Floor; agent: FloorAgent | undefined },
     run: (body: unknown) => T | Promise<T>,
     isNew: (body: unknown) => boolean = () => true,
+    /** Order o0a22: whether this create is for a floor of the Agentic Platform (Shubham) page, where an agent is compulsory. */
+    required: () => boolean = () => false,
   ): unknown {
     const parsed = parseAsk(r.body)
-    if (!parsed.present) return run(r.body)
+    if (!parsed.present) {
+      // Order o0a22: on a Shubham floor a chat is NEVER made without an agent: refused 400 `agent-required` BEFORE anything is made (no floor, no chat, no agent record). An import into an EXISTING agent is not a new chat. Every other
+      // floor (the Old page's: no tag) is exactly as before: no key, the old way.
+      if (required() && isNew(r.body)) throw askError('agent-required')
+      return run(r.body)
+    }
     if (!parsed.ok) throw askError('agent-ask-body')
     const answerOf = (a: AgentAskAnswer) => async (): Promise<T & { agentAsk: AgentAskAnswer }> => ({ ...(await run(parsed.rest)), agentAsk: a })
-    if (!agentAsk.enabled()) return answerOf({ state: 'off', agent: null, own: false, chat: null, why: null })()
     const person = agentAskPerson(r)
     return agentAsk.once(person.id, `${parsed.ask.requestId}|${r.method} ${r.rest}`, async () => {
       if (!isNew(parsed.rest)) return answerOf({ state: 'existing', agent: null, own: false, chat: null, why: null })()
@@ -6587,6 +6592,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
       return { ...made, agentAsk: agentAskAnswer }
     })
   }
+  /** Order o0a22: whether a floor was made on the Agentic Platform (Shubham) page (its tag, shared/floor-platform.ts), so that a chat added to it always has an agent. A floor that is not there is not: the create then fails as it always did. */
+  const onShubhamPage = (floorId: string): boolean => readFloorPlatform(floors.get(floorId)?.platform) === 'shubham'
   /** TRIAD memory step 3: the guard of the chat-link routes, and who is asking: the agent record and the signed-in owner as the one access function knows them. A caller with no usable person id is refused. */
   function agentRecordsAsker(r: MountRequest): { records: AgentRecords; asker: NonNullable<ReturnType<typeof humanAsker>> } {
     const records = agentRecordsOwner(r)
@@ -9999,20 +10006,9 @@ export function createAgentic(o: AgenticOptions): Agentic {
       if (!asker) throw authError(403, 'The agents list is for the owners of this app.', 'admin-only')
       return records.list(asker)
     }],
-    // TRIAD memory step 4 (every new chat first asks for an agent, F-396): what THIS person may choose (any signed-in person: the one access function decides), the owner's switch, and the retry of a link that did not
-    // happen (a person links their OWN chat to an agent they may read; never a move). The first two need no database write; the guard of each is first.
+    // TRIAD memory step 4 (every new chat first asks for an agent, F-396): what THIS person may choose (any signed-in person: the one access function decides) and the retry of a link that did not happen (a person links their OWN
+    // chat to an agent they may read; never a move). The first needs no database write; the guard of each is first. (Order o0a22: the owner's switch is gone.)
     ['GET', /^\/agent-records\/ask$/, async (_, r) => agentAsk.choices(agentAskPerson(r))],
-    [
-      'PUT',
-      /^\/agent-records\/ask-setting$/,
-      (_, r) => {
-        // The owner's switch: a chat's key refused, a signed-in person, the FIRST owner by id (the same door as the other chat choices); the body is exactly { enabled }.
-        if (r.headers['x-sad-chat-key'] !== undefined) throw authError(403, 'Only the owner\'s page may do this; not a chat tool.', 'not-yours')
-        humanOnly(r)
-        firstOwnerOnly(callerOf(r), `${r.method} ${AGENT_API_PREFIX}${AGENTIC_PREFIX}${r.rest}`)
-        return agentAsk.setEnabled(r.body)
-      },
-    ],
     [
       'POST',
       /^\/agent-records\/ask\/link$/,
@@ -10176,12 +10172,20 @@ export function createAgentic(o: AgenticOptions): Agentic {
     [
       'POST',
       /^\/floors$/,
-      (_, r) =>
-        askedCreate(
+      (_, r) => {
+        // Order oec00 / odf98 (F-402): the optional `platform` key tags the floor for the Agentic Platform (Shubham) page (shared/floor-platform.ts). It is checked FIRST, before an `ask` resolves an agent or anything is made: only 'shubham' is a page
+        // (else 400), and only the owners may tag a floor (else 403: a person's floor must never leave the Old page, where they can see it). Absent: exactly as before, no tag.
+        const page = parseNewFloorPlatform(r.body)
+        if (!page.ok) throw apiError(400, FLOOR_PLATFORM_WORDS.bad)
+        if (page.platform && !access.isAdmin(callerOf(r))) throw authError(403, FLOOR_PLATFORM_WORDS.ownersOnly, 'admin-only')
+        return askedCreate(
           r,
           made => ({ floor: made.floor, agent: made.floor.agents.find(a => a.isBoss) ?? made.floor.agents[0] }),
-          (body: unknown) => ({ floor: floors.create(isObject(body) && typeof body.name === 'string' ? body.name : undefined, access.ownerOf(callerOf(r))) }),
-        ),
+          (body: unknown) => ({ floor: floors.create(isObject(body) && typeof body.name === 'string' ? body.name : undefined, access.ownerOf(callerOf(r)), page.platform) }),
+          undefined,
+          () => page.platform !== undefined,
+        )
+      },
     ],
     // Order oa09e: the overlay asks for its Assistant here (a member passes it on: the hub decides, from its whole list). His only (POLICY).
     // F-322 (Akash's request, 23 Nov 2026): the hub's Assistant is the FIRST owner's by his id. A second owner opens his own My Assistant (POST /own-assistant), so this route gives him the usual 403 words and never hands
@@ -10376,6 +10380,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
             refuseAssistantFloorChange(callerOf(r), floorOf(id))
             return floors.addAgent(id, b as NewAgent, access.ownerOf(callerOf(r)))
           },
+          undefined,
+          () => onShubhamPage(id),
         ),
     ],
     [
@@ -10403,6 +10409,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
             }
             return floors.copyAgent(id, b, access.ownerOf(c))
           },
+          undefined,
+          () => onShubhamPage(id),
         ),
     ],
     [
@@ -10461,6 +10469,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
           made => made,
           (body: unknown) => importChat(id, body, access.ownerOf(callerOf(r)), r),
           body => !(isObject(body) && typeof body.agentId === 'string' && body.agentId !== ''),
+          () => onShubhamPage(id),
         ),
       'local',
     ],

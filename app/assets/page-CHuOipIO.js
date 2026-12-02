@@ -1,0 +1,1 @@
+import{i as e}from"./navigation-DHOMPax8.js";function t(){e(`/goals`)}export{t as default};

@@ -1,7 +1,8 @@
 import { AGENT_ASK_ERRORS, AGENT_ASK_WORDS, REQUEST_ID_RE, askWords, type AgentAskAnswer, type AskAgent, type AskChoicesAnswer, type AskRequest } from './agent-ask.ts'
 import { foldName } from './named-agents.ts'
 
-// TRIAD memory step 4, part B (F-396, "whenever we start a new chat ... it is mandatory to select an agent"): the "Which agent?" step before a chat is made by hand. The pure part: from what the Server told the page
+// TRIAD memory step 4, part B (F-396, "whenever we start a new chat ... it is mandatory to select an agent"): the "Which agent?" step before a chat is made by hand. Order o0a22 (the agent is COMPULSORY on the Agentic Platform (Shubham) page): the
+// step is never skipped and there is no way past it without an agent: when the agents cannot be read it says so and offers only Try again and Cancel. The pure part: from what the Server told the page
 // (shared/agent-ask.ts: the choices, the answer of a create) it says WHETHER the step is shown, WHAT it shows and in what words, and WHAT is sent when the person confirms. No network, no store, no clock. The screen is
 // src/agentic/AskAgent.tsx, the session (one step at a time, one create) is src/agentic/ask-agent-store.ts, the four flows (a new floor, an added chat, an added copy, an imported chat) ask it before their create call.
 
@@ -19,9 +20,9 @@ export const ASK_FLOW_WORDS: Record<AskFlowId, { confirm: string; busy: string }
 export const ASK_VIEW_WORDS = {
   loading: 'Looking for your agents…',
   unreadable: 'Your agents could not be read.',
-  /** The failed read: the two ways out. */
-  withoutAgent: 'Make it without an agent',
-  withoutHelp: 'The chat is made as it was before this step, and has no agent until it is linked.',
+  /** The failed read (order o0a22): nothing is made without an agent, so the only ways out are Try again and Cancel. */
+  notOffered: 'Agents are not offered to you here, so nothing can be made on this page.',
+  failedHelp: 'Nothing is made until an agent can be chosen.',
   agentLabel: 'Agent',
   changeAgent: 'Change agent',
   searchLabel: 'Search agents',
@@ -46,13 +47,19 @@ export const ASK_VIEW_WORDS = {
 export type ChoicesRead = { ok: true; answer: AskChoicesAnswer } | { ok: false; status: number }
 
 /**
- * Whether the step is shown. 'skip': the flow goes on exactly as it did before this step (the setting is off, or its saved choice could not be read so the old way is in force; or the Server does not offer the step to
- * this caller: 401 / 403 / 404, an older hub, or a person who may make a chat but has not the Agents feature). 'show': ask. 'failed': the choices could not be read for another reason (nothing reached, a 5xx, an answer that is
- * not one): the step says so, and offers Try again and "make it without an agent" (the old way, said plainly), never a silent skip.
+ * What the step does with what was read (order o0a22: there is no skip any more; on the Shubham page a chat is never made without an agent). 'show': ask, with these choices. 'failed': there is nothing to choose from (nobody signed in,
+ * nothing reached, a 5xx, an answer that is not one, or the Server does not offer the choice to this caller: 401 / 403 / 404, an older hub or a person without the Agents feature): the step says so, and offers only Try again and
+ * Cancel. `null` is nobody signed in.
  */
-export function askPlan(read: ChoicesRead): 'skip' | 'show' | 'failed' {
-  if (read.ok) return read.answer.enabled && read.answer.settingReadable ? 'show' : 'skip'
-  return read.status === 401 || read.status === 403 || read.status === 404 ? 'skip' : 'failed'
+export function askPlan(read: ChoicesRead | null): 'show' | 'failed' {
+  return read?.ok ? 'show' : 'failed'
+}
+
+/** The sentence of a failed step: nobody signed in (the Server's own words for it), the choice is not offered to this caller (401 / 403 / 404), or it could not be read at all. */
+export function failedWords(read: ChoicesRead | null): string {
+  if (read === null) return AGENT_ASK_ERRORS['agent-ask-person'][1]
+  if (read.ok) return ''
+  return read.status === 401 || read.status === 403 || read.status === 404 ? ASK_VIEW_WORDS.notOffered : ASK_VIEW_WORDS.unreadable
 }
 
 /** One agent as a row of the list. */

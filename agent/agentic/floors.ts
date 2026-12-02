@@ -34,6 +34,7 @@ import { executionIdentityOf, requireLegacyExecution } from './runtime-engine.ts
 import { validatePreparedConversation } from './prepared-conversation.ts'
 import type { ExecutionCommitStamp } from './execution-intents.ts'
 import type { FloorEventInput } from './floor-events.ts'
+import { readFloorPlatform, type FloorPlatform } from '../../shared/floor-platform.ts'
 
 // F-018: floors and their agents (agentic-claude-manager server/lib/floors.js), kept in
 // <state>/agent/agentic/floors.json. A floor starts with its boss seated; the page owns the
@@ -192,6 +193,8 @@ function hydrateFloor(raw: unknown): Floor | null {
     createdAt: created,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : created,
     createdBy: ownerOf(raw.createdBy),
+    // Order oec00 / odf98: the page the floor belongs to, only a known one; a floor stored without it stays without it (the Old page's).
+    ...(readFloorPlatform(raw.platform) ? { platform: readFloorPlatform(raw.platform) } : {}),
     agents: raw.workspace === 'pc-control' ? agents : repairAgents(agents),
   }
 }
@@ -225,8 +228,8 @@ export interface FloorStore {
   validatePatch(id: string, patch: FloorPatch, as?: ChatOwner): Floor
   list(): Floor[]
   get(id: string): Floor | null
-  /** `as` (F-118): who makes it; the floor and its Lead are theirs. */
-  create(name?: string, as?: ChatOwner | null): Floor
+  /** `as` (F-118): who makes it; the floor and its Lead are theirs. `platform` (order oec00): the page it belongs to, set only here, once (absent: the Old page's). */
+  create(name?: string, as?: ChatOwner | null, platform?: FloorPlatform): Floor
   /** `as` (F-118): who edits the chart; agents they add are theirs. */
   patch(id: string, patch: FloorPatch, as?: ChatOwner | null): Floor
   /** F-118: replaces who a chat is shared with (the owner's or an admin's call; the caller checks). `as`: who changed it (the floor-events line). */
@@ -683,7 +686,7 @@ export function createFloorStore(file: string, onChange: () => void = () => {}, 
       return f ? clone(f) : null
     },
 
-    create(name, as) {
+    create(name, as, platform) {
       assertWritable()
       const t = now()
       const floor: Floor = {
@@ -695,6 +698,7 @@ export function createFloorStore(file: string, onChange: () => void = () => {}, 
         createdAt: t,
         updatedAt: t,
         createdBy: as ?? null,
+        ...(platform ? { platform } : {}),
         agents: [hydrateAgent({ name: 'Lead', role: 'Orchestrator', isBoss: true, md: LEAD_MD, x: 320, y: 40, owner: as }, 0)],
       }
       floors = [floor, ...floors]

@@ -6,7 +6,6 @@ import { ensureOwnAssistantRow, listAgentRows, type AgentDbRow } from '../appdb/
 import { linkChat } from '../appdb/chat-links.ts'
 import { isChatId, isHumanId } from '../appdb/ids.ts'
 import type { AppDbService } from '../appdb/service.ts'
-import type { AgentAskSetting } from './agent-ask-settings.ts'
 import { AGENT_RECORD_AUDIENCE, humanAsker, usableSql, type Sql } from './agent-records.ts'
 
 // TRIAD memory step 4 (every new chat first asks for an agent, F-396): what the hub does when a PERSON makes a chat by hand. Four things, and nothing else:
@@ -38,20 +37,16 @@ export type Resolved =
 export interface AgentAskOptions {
   appDb: () => AppDbService | null
   rules: () => Rules
-  setting: AgentAskSetting
   now?: () => number
   log?: Pick<Logger, 'info' | 'warn'>
 }
 
 export interface AgentAsk {
-  enabled(): boolean
   choices(person: AskPerson): Promise<AskChoicesAnswer>
   resolve(person: AskPerson, choice: string | null): Promise<Resolved>
   attach(resolved: Resolved, chat: AskChat): Promise<AgentAskAnswer>
   linkExisting(person: AskPerson, choice: string | null, chat: AskChat): Promise<AskLinkAnswer>
   once<T>(personId: string, requestId: string, run: () => Promise<T>): Promise<T>
-  /** The owner's switch: exactly { enabled: boolean }. */
-  setEnabled(raw: unknown): { enabled: boolean }
 }
 
 export const askError = (code: AgentAskErrorCode) => Object.assign(apiError(AGENT_ASK_ERRORS[code][0], AGENT_ASK_ERRORS[code][1]), { code })
@@ -119,18 +114,13 @@ export function createAgentAsk(o: AgentAskOptions): AgentAsk {
   }
 
   return {
-    enabled: () => o.setting.enabled(),
-
     async choices(person) {
-      const enabled = o.setting.enabled()
-      const settingReadable = !o.setting.unreadable()
       const asker = humanAsker(person.id)
       const ownId = ownAssistantId(person.id)
       const ownName = ownAssistantName(person)
-      const base = { enabled, settingReadable }
+      // Order o0a22: there is no switch any more; the step is always on (the two fields are kept, true, for an older page).
+      const base = { enabled: true, settingReadable: true }
       if (!asker) throw askError('agent-ask-person')
-      // A switched-off feature asks the database nothing.
-      if (!enabled) return { ...base, source: o.appDb() ? 'database' : 'file', ready: false, own: null, agents: [] }
       const sql = await usableSql(o.appDb(), false)
       if (!sql) return { ...base, source: 'file', ready: false, own: { id: ownId, name: ownName, exists: false }, agents: [] }
       let rows: AgentDbRow[]
@@ -184,13 +174,6 @@ export function createAgentAsk(o: AgentAskOptions): AgentAsk {
         if (inflight.get(key)?.run === p) inflight.delete(key)
       })
       return p
-    },
-
-    setEnabled(raw) {
-      const before = o.setting.enabled()
-      const after = o.setting.set(raw).askForAgent
-      if (after !== before) o.log?.info(`ask for an agent when starting a chat: ${after ? 'on' : 'off'}`)
-      return { enabled: after }
     },
   }
 }
