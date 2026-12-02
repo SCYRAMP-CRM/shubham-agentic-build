@@ -202,6 +202,10 @@ export const ROUTES: readonly RouteRule[] = [
   r('DELETE', FLOOR, ['agents'], true),
   r('POST', `${FLOOR}\\/agents`, ['agents'], true),
   r('POST', `${FLOOR}\\/agents\\/copy`, ['agents'], true),
+  // TRIAD memory step 4 (every new chat first asks for an agent): a person who may make a chat (the Agents feature) is asked which agent it is an instance of, and may link their OWN chat to an agent they may read.
+  // Only these two routes of the agent record; the rest of /agent-records is the owners' (agent/agentic/access.ts POLICY).
+  r('GET', `${A}\\/agent-records\\/ask`, ['agents']),
+  r('POST', `${A}\\/agent-records\\/ask\\/link`, ['agents']),
   r('GET', `${FLOOR}\\/transcripts`, ['agents'], true),
   r('GET', `${FLOOR}\\/memory`, ['agents'], true),
   r('POST', `${FLOOR}\\/memory`, ['agents'], true),

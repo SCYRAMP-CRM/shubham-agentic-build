@@ -185,6 +185,9 @@ import { createQuickSettings } from './quick-settings.ts'
 import { createChatSettings } from './chat-settings.ts'
 import { createNamedAgents, type NamedAgentsStore } from './named-agents.ts'
 import { createAgentRecords, humanAsker, hubRules, type AgentRecords, type HubChat, type HubSnapshot } from './agent-records.ts'
+import { askError, createAgentAsk, type AskChat, type AskPerson } from './agent-ask.ts'
+import { createAgentAskSetting } from './agent-ask-settings.ts'
+import { parseAsk, type AgentAskAnswer } from '../../shared/agent-ask.ts'
 import { createGoalAddCap, GOAL_ADD_ALL_CAP_WORDS, GOAL_ADD_CAP_WORDS, GOAL_ADD_OTHER_PERSON_WORDS } from './goal-add-cap.ts'
 import { createQuickForwarding } from './quick-forwarding.ts'
 import { quickUntappedSender } from '../../shared/quick-forwarding.ts'
@@ -1302,6 +1305,11 @@ export function createAgentic(o: AgenticOptions): Agentic {
     }
   }
   const agentRecords: AgentRecords = createAgentRecords({ appDb: () => (mode() === 'member' ? null : appDb), file: namedAgents, rules: () => hubRules(() => o.auth?.admins() ?? [SBSKRRT_OWNER.id]), hub: hubSnapshot, ...(log ? { log } : {}) })
+  // TRIAD memory step 4 (every new chat first asks for an agent, F-396): the owner's choice "Ask for an agent when starting a chat" (agent-ask.json, default ON), and what the four create routes do with their optional
+  // `ask` key (agent-ask.ts). Used from three places only: agentAskPerson / askedCreate below and the three /agent-records/ask routes.
+  const agentAskSetting = createAgentAskSetting(path.join(o.dir, 'agent-ask.json'))
+  if (agentAskSetting.unreadable()) log?.warn('ask for an agent when starting a chat: the saved choice (agent-ask.json) could not be read; chats start the old way (no step, no link) until an owner chooses again')
+  const agentAsk = createAgentAsk({ appDb: () => (mode() === 'member' ? null : appDb), rules: () => hubRules(() => o.auth?.admins() ?? [SBSKRRT_OWNER.id]), setting: agentAskSetting, ...(log ? { log } : {}) })
   const appDbTick = () => { if (mode() !== 'member') void appDb?.tick().then(() => agentRecords.sync()).catch(() => {}) }
   const appDbTimer = appDb ? setInterval(appDbTick, 5 * 60_000) : null
   appDbTimer?.unref()
@@ -6537,6 +6545,48 @@ export function createAgentic(o: AgenticOptions): Agentic {
     agentsPageOwner(r)
     return agentRecords
   }
+  /**
+   * TRIAD memory step 4: who asks for an agent. In this order, BEFORE anything is read, made or linked: a chat's key is refused (an agent never picks an agent for a chat), then every caller who is not a signed-in CRM person
+   * (humanOnly: the open app, a machine token, an expired cookie), then a person whose id cannot be a human id. ANY signed-in person passes (not only an owner): what they may choose is decided by the one access function.
+   */
+  function agentAskPerson(r: MountRequest): AskPerson {
+    if (r.headers['x-sad-chat-key'] !== undefined) throw authError(403, 'Only the owner\'s page may do this; not a chat tool.', 'not-yours')
+    humanOnly(r)
+    const p = callerOf(r).person
+    if (!p || !humanAsker(p.id)) throw askError('agent-ask-person')
+    return { id: p.id, name: p.name, username: p.username }
+  }
+  /**
+   * TRIAD memory step 4: the four routes where a person makes a chat by hand take ONE optional body key, `ask` ({ agent, requestId }, shared/agent-ask.ts). Key ABSENT: `run(body)` exactly as before (returned as it is, a
+   * plain value or a promise: nothing changes for old pages, the tests, code and agents). Key not well formed: 400. Setting OFF: the key is taken off and the chat is made as before (the answer says "off"). Setting ON: the
+   * person is checked FIRST (a chat's key refused), the agent is resolved BEFORE the chat is made (an agent the person may not read refuses, nothing is made), the chat is made by `run` on the body as it was before the
+   * key, then linked; a link that cannot be written leaves the chat and says "not linked yet". A double submit (the same request id) is ONE chat. `chatOf` says which chat `run` made (null: none to link);
+   * `isNew` false: the request used an agent that already existed (an import into an existing chat), so there is nothing to link.
+   */
+  function askedCreate<T extends { floor: Floor }>(
+    r: MountRequest,
+    chatOf: (made: T) => { floor: Floor; agent: FloorAgent | undefined },
+    run: (body: unknown) => T | Promise<T>,
+    isNew: (body: unknown) => boolean = () => true,
+  ): unknown {
+    const parsed = parseAsk(r.body)
+    if (!parsed.present) return run(r.body)
+    if (!parsed.ok) throw askError('agent-ask-body')
+    const answerOf = (a: AgentAskAnswer) => async (): Promise<T & { agentAsk: AgentAskAnswer }> => ({ ...(await run(parsed.rest)), agentAsk: a })
+    if (!agentAsk.enabled()) return answerOf({ state: 'off', agent: null, own: false, chat: null, why: null })()
+    const person = agentAskPerson(r)
+    return agentAsk.once(person.id, `${parsed.ask.requestId}|${r.method} ${r.rest}`, async () => {
+      if (!isNew(parsed.rest)) return answerOf({ state: 'existing', agent: null, own: false, chat: null, why: null })()
+      const resolved = await agentAsk.resolve(person, parsed.ask.agent)
+      const made = await run(parsed.rest)
+      const c = chatOf(made)
+      const chat: AskChat | null = c.agent ? { chat: `chat:${c.agent.id}`, floorName: c.floor.name } : null
+      const agentAskAnswer: AgentAskAnswer = chat
+        ? await agentAsk.attach(resolved, chat)
+        : { state: 'not-linked', agent: resolved.ok ? resolved.agent : null, own: resolved.own, chat: null, why: 'agent-ask-no-chat' }
+      return { ...made, agentAsk: agentAskAnswer }
+    })
+  }
   /** TRIAD memory step 3: the guard of the chat-link routes, and who is asking: the agent record and the signed-in owner as the one access function knows them. A caller with no usable person id is refused. */
   function agentRecordsAsker(r: MountRequest): { records: AgentRecords; asker: NonNullable<ReturnType<typeof humanAsker>> } {
     const records = agentRecordsOwner(r)
@@ -9949,6 +9999,47 @@ export function createAgentic(o: AgenticOptions): Agentic {
       if (!asker) throw authError(403, 'The agents list is for the owners of this app.', 'admin-only')
       return records.list(asker)
     }],
+    // TRIAD memory step 4 (every new chat first asks for an agent, F-396): what THIS person may choose (any signed-in person: the one access function decides), the owner's switch, and the retry of a link that did not
+    // happen (a person links their OWN chat to an agent they may read; never a move). The first two need no database write; the guard of each is first.
+    ['GET', /^\/agent-records\/ask$/, async (_, r) => agentAsk.choices(agentAskPerson(r))],
+    [
+      'PUT',
+      /^\/agent-records\/ask-setting$/,
+      (_, r) => {
+        // The owner's switch: a chat's key refused, a signed-in person, the FIRST owner by id (the same door as the other chat choices); the body is exactly { enabled }.
+        if (r.headers['x-sad-chat-key'] !== undefined) throw authError(403, 'Only the owner\'s page may do this; not a chat tool.', 'not-yours')
+        humanOnly(r)
+        firstOwnerOnly(callerOf(r), `${r.method} ${AGENT_API_PREFIX}${AGENTIC_PREFIX}${r.rest}`)
+        return agentAsk.setEnabled(r.body)
+      },
+    ],
+    [
+      'POST',
+      /^\/agent-records\/ask\/link$/,
+      async (_, r) => {
+        const person = agentAskPerson(r)
+        const b = r.body
+        if (!isObject(b) || typeof b.chat !== 'string' || Object.keys(b).some(k => k !== 'chat' && k !== 'agent') || !(b.agent === undefined || b.agent === null || typeof b.agent === 'string')) throw askError('agent-ask-body')
+        if (typeof b.agent === 'string' && !/^agent:[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(b.agent)) throw askError('agent-ask-id')
+        if (!/^chat:[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(b.chat)) throw askError('agent-ask-id')
+        // The chat must be the caller's OWN (the one right that makes it theirs to give an agent): not theirs, or not there, is the same 404.
+        const chatId = b.chat.slice('chat:'.length)
+        const matches: { floor: Floor; agent: FloorAgent }[] = []
+        for (const f of floors.list()) {
+          if (isPcControl(f)) continue
+          for (const a of f.agents) if (a.id === chatId) matches.push({ floor: f, agent: a })
+        }
+        // A chat id that more than one chat has cannot be named safely (the same rule as the Chats tab's).
+        const found = matches.length === 1 ? matches[0] : null
+        if (!found) throw askError('agent-ask-no-chat')
+        try {
+          access.needChat(callerOf(r), found.agent, 'owner', 'POST /agent-records/ask/link')
+        } catch {
+          throw askError('agent-ask-no-chat')
+        }
+        return agentAsk.linkExisting(person, typeof b.agent === 'string' ? b.agent : null, { chat: b.chat, floorName: found.floor.name })
+      },
+    ],
     // TRIAD memory step 3 (the chats view): the chats not linked to any agent yet (for "Link a chat"), one agent's chats merged with the hub's live state, and the owner's act of linking or unlinking ONE chat. Each row
     // first asks agentRecordsAsker(r): no chat key, a signed-in person, an administrator. The bodies are exactly { chat } (and, for a link, an optional move: boolean).
     ['GET', /^\/agent-records\/linkable-chats$/, async (_, r) => {
@@ -10081,7 +10172,17 @@ export function createAgentic(o: AgenticOptions): Agentic {
       },
       'local',
     ],
-    ['POST', /^\/floors$/, (_, r) => ({ floor: floors.create(isObject(r.body) && typeof r.body.name === 'string' ? r.body.name : undefined, access.ownerOf(callerOf(r))) })],
+    // Step 4: a new floor is a new chat (its Lead): the optional `ask` key makes it an instance of an agent (askedCreate); without the key, exactly as before.
+    [
+      'POST',
+      /^\/floors$/,
+      (_, r) =>
+        askedCreate(
+          r,
+          made => ({ floor: made.floor, agent: made.floor.agents.find(a => a.isBoss) ?? made.floor.agents[0] }),
+          (body: unknown) => ({ floor: floors.create(isObject(body) && typeof body.name === 'string' ? body.name : undefined, access.ownerOf(callerOf(r))) }),
+        ),
+    ],
     // Order oa09e: the overlay asks for its Assistant here (a member passes it on: the hub decides, from its whole list). His only (POLICY).
     // F-322 (Akash's request, 23 Nov 2026): the hub's Assistant is the FIRST owner's by his id. A second owner opens his own My Assistant (POST /own-assistant), so this route gives him the usual 403 words and never hands
     // him Shubham's chat, nor makes a hub Assistant as him. The open app and the PC's own program are the first owner (access.ownerOf): unchanged.
@@ -10263,34 +10364,46 @@ export function createAgentic(o: AgenticOptions): Agentic {
     [
       'POST',
       /^\/floors\/([^/]+)\/agents$/,
-      ([id], r) => {
-        const b = isObject(r.body) ? r.body : {}
-        if (b.model !== undefined && !(AGENT_MODELS as readonly unknown[]).includes(b.model)) throw apiError(400, 'model is opus, sonnet or haiku')
-        // R1b: an add to a personal Assistant's floor is refused the same as agent_hire's.
-        refuseAssistantFloorChange(callerOf(r), floorOf(id))
-        return floors.addAgent(id, b as NewAgent, access.ownerOf(callerOf(r)))
-      },
+      ([id], r) =>
+        // Step 4: the optional `ask` key makes the new chat an instance of an agent (askedCreate); without the key, exactly as before.
+        askedCreate(
+          r,
+          made => made,
+          (body: unknown) => {
+            const b = isObject(body) ? body : {}
+            if (b.model !== undefined && !(AGENT_MODELS as readonly unknown[]).includes(b.model)) throw apiError(400, 'model is opus, sonnet or haiku')
+            // R1b: an add to a personal Assistant's floor is refused the same as agent_hire's.
+            refuseAssistantFloorChange(callerOf(r), floorOf(id))
+            return floors.addAgent(id, b as NewAgent, access.ownerOf(callerOf(r)))
+          },
+        ),
     ],
     [
       // F-316 T2: a new chat that is a COPY of another and an instance of its template (shared/agentic.ts CopyAgentRequest). The floor it lands on is ruled like an add (POLICY floor('manage')) and by R1b;
       // the SOURCE must be the caller's own chat (an administrator's, any): the copy takes its brief. One write or none (floors.ts copyAgent).
       'POST',
       /^\/floors\/([^/]+)\/agents\/copy$/,
-      ([id], r) => {
-        const c = callerOf(r)
-        const b = isObject(r.body) ? r.body : {}
-        refuseAssistantFloorChange(c, floorOf(id))
-        const from = isObject(b.from) ? b.from : null
-        if (from && typeof from.floorId === 'string' && typeof from.agentId === 'string') {
-          const source = floorOf(from.floorId)
-          if (isPcControl(source)) throw immutablePcControl()
-          const chat = agentOf(source, from.agentId)
-          access.needChat(c, chat, 'owner', 'POST /floors/:id/agents/copy')
-          // Agent 14's T2-1: a template name on a source that is in no family STARTS one and stamps the source: the first owner's door (a chat's key and a second owner are refused), before anything is written.
-          if (!chat.template && typeof b.templateName === 'string' && templateName(b.templateName) !== '') templateOwner(r)
-        }
-        return floors.copyAgent(id, b, access.ownerOf(c))
-      },
+      ([id], r) =>
+        // Step 4: the optional `ask` key makes the copy an instance of an agent (askedCreate); without the key, exactly as before.
+        askedCreate(
+          r,
+          made => made,
+          (body: unknown) => {
+            const c = callerOf(r)
+            const b = isObject(body) ? body : {}
+            refuseAssistantFloorChange(c, floorOf(id))
+            const from = isObject(b.from) ? b.from : null
+            if (from && typeof from.floorId === 'string' && typeof from.agentId === 'string') {
+              const source = floorOf(from.floorId)
+              if (isPcControl(source)) throw immutablePcControl()
+              const chat = agentOf(source, from.agentId)
+              access.needChat(c, chat, 'owner', 'POST /floors/:id/agents/copy')
+              // Agent 14's T2-1: a template name on a source that is in no family STARTS one and stamps the source: the first owner's door (a chat's key and a second owner are refused), before anything is written.
+              if (!chat.template && typeof b.templateName === 'string' && templateName(b.templateName) !== '') templateOwner(r)
+            }
+            return floors.copyAgent(id, b, access.ownerOf(c))
+          },
+        ),
     ],
     [
       // F-316 T2: the first owner's one click that gives a floor's chats a template, with a copy of floors.json kept first; and its undo (exactly those chats).
@@ -10338,7 +10451,19 @@ export function createAgentic(o: AgenticOptions): Agentic {
       /^\/floors\/([^/]+)\/agents\/([^/]+)\/share$/,
       ([id, agentId], r) => shareChat(id, agentId, r.body, callerOf(r)),
     ],
-    ['POST', /^\/floors\/([^/]+)\/import$/, ([id], r) => importChat(id, r.body, access.ownerOf(callerOf(r)), r), 'local'],
+    // Step 4: an import makes a new chat unless it names an existing agent (then nothing is made and nothing is linked); the optional `ask` key (askedCreate) as on the other three.
+    [
+      'POST',
+      /^\/floors\/([^/]+)\/import$/,
+      ([id], r) =>
+        askedCreate(
+          r,
+          made => made,
+          (body: unknown) => importChat(id, body, access.ownerOf(callerOf(r)), r),
+          body => !(isObject(body) && typeof body.agentId === 'string' && body.agentId !== ''),
+        ),
+      'local',
+    ],
     ['POST', /^\/floors\/([^/]+)\/agents\/([^/]+)\/chat$/, ([id, agentId], r) => {
       const body = r.body
       if (isObject(body) && ['executionVersion', 'openIntentId', 'expectedExecution'].some(k => Object.hasOwn(body, k))) {

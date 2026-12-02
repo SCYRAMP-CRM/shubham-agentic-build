@@ -1,4 +1,5 @@
 import { agentIdOf, type AddAgentAnswer, type AgentFileWhy, type AgentRecord, type AgentRecordsAnswer, type AgentSource } from '../../shared/agent-records.ts'
+import { ownAssistantId } from '../../shared/agent-ask.ts'
 import { AGENT_CHATS_ERRORS, isLiveState, type AgentChatState, type AgentChatsAnswer, type AgentChatsErrorCode, type LinkAnswer, type LinkableChat, type LinkableChatsAnswer, type LinkableFloor, type LinkedChat, type UnlinkAnswer } from '../../shared/agent-chats.ts'
 import { NAME_WORDS, cleanDisplay, type NameWhy, type NamedAgent } from '../../shared/named-agents.ts'
 import { apiError } from '../api.ts'
@@ -11,7 +12,22 @@ import type { AppDbService } from '../appdb/service.ts'
 import type { NamedAgentsStore } from './named-agents.ts'
 
 /** The pool's tagged template, as the service hands it out (this module never imports the pool itself: the ONE pool is in appdb/pool.ts). */
-type Sql = Awaited<ReturnType<AppDbService['db']['sql']>>
+export type Sql = Awaited<ReturnType<AppDbService['db']['sql']>>
+
+/**
+ * The pool, when the database can be used for agents: ready, every migration of this build applied (null otherwise, and when it cannot be asked). `fresh` asks the database now (a write), else the last check of at most
+ * a minute ago answers. ONE rule for the agent record, the chat links and step 4's ask (agent-ask.ts).
+ */
+export async function usableSql(service: AppDbService | null, fresh: boolean): Promise<Sql | null> {
+  if (!service) return null
+  try {
+    const c = await service.db.check(fresh)
+    if (c.state !== 'ready' || !c.migrations || c.migrations.pending !== 0) return null
+    return await service.db.sql()
+  } catch {
+    return null
+  }
+}
 
 // TRIAD memory step 2 (the real agent record, "the Overview tab"): what the hub does with the app database for the list of named agents. It joins three things and holds nothing of its own:
 //   - the app database (agent/appdb/agents.ts), used only when it is READY (the password is set, it answers, and every migration of this build is applied), checked fresh when an agent is added;
@@ -81,7 +97,8 @@ export function hubRules(admins: () => readonly string[]): Rules {
   }
   return {
     isOwner,
-    mayReadMemoryOf: (asker, _memory) => (asker.kind === 'human' ? isOwner(asker.id) : asker.kind === 'system'),
+    // Step 4: a person who is not an owner reads exactly one thing: their OWN Assistant (agent:assistant-<their CRM id>). Nothing else of anyone's.
+    mayReadMemoryOf: (asker, memory) => (asker.kind === 'human' ? isOwner(asker.id) || memory === ownAssistantId(asker.id.slice('human:'.length)) : asker.kind === 'system'),
   }
 }
 
@@ -153,15 +170,7 @@ export function createAgentRecords(o: AgentRecordsOptions): AgentRecords {
 
   /** The pool, when the database can be used for agents: ready, every migration of this build applied. `fresh` asks the database now (an add), else the last check of at most a minute ago answers. */
   async function usable(fresh: boolean): Promise<Sql | null> {
-    const service = o.appDb()
-    if (!service) return null
-    try {
-      const c = await service.db.check(fresh)
-      if (c.state !== 'ready' || !c.migrations || c.migrations.pending !== 0) return null
-      return await service.db.sql()
-    } catch {
-      return null
-    }
+    return usableSql(o.appDb(), fresh)
   }
 
   /** Linking is an OWNER'S act: only a person who is an owner (never a run, never an agent) makes or takes away a link, whatever the route's own guard said. */

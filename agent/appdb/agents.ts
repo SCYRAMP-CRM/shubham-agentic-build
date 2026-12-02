@@ -97,6 +97,39 @@ export async function addAgentRow(sql: Sql, agent: NamedAgent, o: { beforeCommit
   })
 }
 
+/**
+ * TRIAD memory step 4: a person's OWN ASSISTANT as an agent record, made the first time it is needed and never twice. Its id carries the CRM person's id (`agent:assistant-<id>`, made by the caller), so the primary key
+ * is the stable key; the check and the insert run under the SAME lock as every other write of the agent record, so a double tap and two hubs at once get ONE row. It is an instance of the default template. Its
+ * name is the caller's ("<person> Assistant"); when another agent already has that name (case and accents do not count) a short tail of the person's id is added, so the unique name key of 0004 never refuses it.
+ * An agent that exists is returned as it is (its name is never changed: a person or an owner may have renamed it).
+ */
+export async function ensureOwnAssistantRow(sql: Sql, o: { id: string; name: string }): Promise<{ agent: AgentDbRow; created: boolean }> {
+  return sql.begin(async (tx): Promise<{ agent: AgentDbRow; created: boolean }> => {
+    await tx`select pg_advisory_xact_lock(${LOCK_KEY}::bigint)`
+    const row = async (): Promise<AgentDbRow> => {
+      const [r] = await tx`
+        select a.id, a.name, a.template_id, t.name as template_name, a.status, a.created_at, 0 as chats_total
+          from agents a left join templates t on t.id = a.template_id where a.id = ${o.id}`
+      return toRow(r)
+    }
+    if ((await tx`select 1 as x from agents where id = ${o.id}`).length > 0) return { agent: await row(), created: false }
+    await ensureDefaultTemplate(tx)
+    // The person's own id, from the typed id: the tail that tells two people of one name apart.
+    const tail = o.id.replace(/[^A-Za-z0-9]/g, '').slice(-4)
+    const names = [o.name, `${o.name} (${tail})`, `${o.name} (${o.id.replace(/[^A-Za-z0-9]/g, '').slice(-8)})`]
+    for (const name of names) {
+      const key = foldName(name)
+      if ((await tx`select 1 as x from agents where name_key = ${key}`).length > 0) continue
+      await tx`
+        insert into agents (id, name, name_key, template_id, status)
+        values (${o.id}, ${name}, ${key}, ${DEFAULT_TEMPLATE.id}, 'active')`
+      return { agent: await row(), created: true }
+    }
+    // Three names all taken by other agents: nothing is made (the caller says the chat has no agent yet).
+    throw Object.assign(new Error('own assistant name taken'), { code: 'own-assistant-name' })
+  })
+}
+
 export type SyncResult =
   | { kind: 'import'; imported: number; skipped: number }
   | { kind: 'catch-up'; added: number; skipped: number }

@@ -33,6 +33,11 @@ PostgreSQL 18 on the Server, localhost only. One database `shubham_agentic`, one
 - Link, move (only when asked: `move: true`) and unlink are ONE transaction each under the same lock as the rest of the agent record. A chat with remembered turns (step 6) is never moved or unlinked. Unlinking takes only the link; the hub's chat is untouched; a chat the hub no longer has stays listed as "gone" until an owner unlinks it.
 - **Reading**: `GET /agentic/agent-records/<agent id>/chats` (the agent's chats merged with the live state), `GET /agentic/agent-records/linkable-chats` (every floor chat not linked yet, grouped by floor), and the Overview's count in `GET /agentic/agent-records` (`chats: { total, running }`: total = linked chats, running = those the hub says are live now). Writes: `POST .../chats/link { chat, move? }` and `POST .../chats/unlink { chat }`. All the owners' only; reads through the one access function.
 
+## Step 4: every new chat first asks for an agent (no new migration: agent/appdb/agents.ts ensureOwnAssistantRow, agent/agentic/agent-ask.ts)
+- **A person's own Assistant as an agent record** is made the first time it is needed, never twice: its id is `agent:assistant-<the CRM person's id, lower case>`, so the primary key is the stable key (no column, no index, no migration); the check and the insert run under the same advisory lock as every other write of the agent record, so a double tap and two hubs at once get ONE row. It is an instance of the default template, named "<name> Assistant" (a short tail of the person's id is added when another agent already has that name, so the unique name key of 0004 never refuses it). It is not the floor "My Assistant" (F-162), which is untouched.
+- **What a person reads** (the one access function): an owner reads every agent; anybody else reads exactly their own Assistant. The record's audience is `{ owners, humans: [that person] }` for an Assistant and `{ owners }` for every other agent.
+- **The link** is still written only through `chat-links.ts`, when the chat is made, never as a move. The setting "Ask for an agent when starting a chat" (default ON) is a small file of the hub (`agent-ask.json`), not a table; OFF is today's behaviour exactly.
+
 ## Applying them (once, after review) and checking
 The hub never runs migrations by itself. A person runs:
 
