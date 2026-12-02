@@ -4,6 +4,7 @@ import { createSshTerm } from './pc-ssh-term.ts'
 import { createSshStatus, PC_SSH_STREAM } from './pc-ssh.ts'
 import { readSsh, realSshDeps } from './pc-ssh-read.ts'
 import { createPcDeps, PC_DEPS_STREAM } from './pc-deps.ts'
+import { createPcSetupRun, PC_SETUP_STREAM } from './pc-setup-run.ts'
 import { createPcDesktop } from './pc-desktop.ts'
 import { readDeps } from './pc-deps-read.ts'
 import { findClaude, loadNodePty } from './agentic/chats.ts'
@@ -272,6 +273,7 @@ export async function startAgent(config: Config, log: Logger = rootLog, extras: 
   let pcPorts: ReturnType<typeof createPcPorts> | null = null
   let sshStatus: ReturnType<typeof createSshStatus> | null = null
   let pcDeps: ReturnType<typeof createPcDeps> | null = null
+  let pcSetupRun: ReturnType<typeof createPcSetupRun> | null = null
   let pcResources: ReturnType<typeof createPcResources> | null = null
   const onOpen = {
     [PC_BUILD_STREAM]: (meta: OpenMeta) => {
@@ -292,6 +294,11 @@ export async function startAgent(config: Config, log: Logger = rootLog, extras: 
     [PC_DEPS_STREAM]: (meta: OpenMeta) => {
       if (!pcDeps) throw new Error('the dependency list is unavailable')
       return pcDeps.serve(meta)
+    },
+    // F-405 (order o2bc5): the Server sends this PC one step of the Setup list to run on it (shared/pc-setup-run.ts: an id from a fixed list, never a command). Only its own Server, only for the owner.
+    [PC_SETUP_STREAM]: (meta: OpenMeta) => {
+      if (!pcSetupRun) throw new Error('setup steps are unavailable')
+      return pcSetupRun.serve(meta)
     },
     // Order odbd8: the Server asks this PC what it is using (PC control's Resources tab). Read only.
     [PC_RESOURCES_STREAM]: (meta: OpenMeta) => {
@@ -711,6 +718,24 @@ export async function startAgent(config: Config, log: Logger = rootLog, extras: 
       const m = devices.member(id)
       return m ? { name: m.name } : null
     },
+  })
+
+  // F-405 (order o2bc5): the Setup page's Run button. This PC runs a step of the fixed list (shared/pc-setup-run.ts) on itself; the Server sends the order for a member over their link.
+  // The owner only, by hand (the page's own signed-in person; a chat tool is refused). Nothing it prints is kept anywhere but in memory.
+  pcSetupRun = createPcSetupRun({
+    selfId: identity.id,
+    role: () => role,
+    hubId: () => devices.hub()?.id ?? null,
+    auth,
+    peer: id => {
+      const mux = hub?.links.mux(id)
+      return mux ? { open: () => mux.open(PC_SETUP_STREAM, {}) } : null
+    },
+    member: id => {
+      const m = devices.member(id)
+      return m ? { name: m.name } : null
+    },
+    log: log.child('setup-run'),
   })
 
   // Order odbd8: PC control's Resources tab. Each PC notes its CPU and memory every 3 s (the graphs' last 15 minutes) and reads the rest only while
@@ -1314,7 +1339,7 @@ export async function startAgent(config: Config, log: Logger = rootLog, extras: 
       const available = extras.newerBuild?.() ?? null
       return current === null && available === null ? null : { current, available }
     }
-    api = await startApi({ port: ports.api, token, actions, onClients, auth, access: featureAccess, buildBadge, log: log.child('api'), mounts: [pcBuild.mount, pcPorts.mount, sshTerm.mount, pcResources.mount, pcDeps.mount, pcDesktop.mount,createPhoneAppsMount({ auth, log: log.child('phone-apps') }), createCpuProfileMount({ dir: paths.agent, log: log.child('diag') }), agentic?.mount ?? agenticOff(),...(agentic ? [agentic.voiceMount, agentic.crmFiles.mount, agentic.browserMount,
+    api = await startApi({ port: ports.api, token, actions, onClients, auth, access: featureAccess, buildBadge, log: log.child('api'), mounts: [pcBuild.mount, pcPorts.mount, sshTerm.mount, pcResources.mount, pcDeps.mount, pcSetupRun.mount, pcDesktop.mount,createPhoneAppsMount({ auth, log: log.child('phone-apps') }), createCpuProfileMount({ dir: paths.agent, log: log.child('diag') }), agentic?.mount ?? agenticOff(),...(agentic ? [agentic.voiceMount, agentic.crmFiles.mount, agentic.browserMount,
       createMcpCatalogMount({ registryFile: path.join(paths.agent, 'agentic', 'mcp-servers.json'), pc: () => ({ id: identity.id, name: config.name }), auth })] : []), ...(whatsapp ? [whatsapp.mount] : []), createWhatsAppBackendProxy({ dir: waBackendDir, backend: () => waBackend?.view() ?? waBackendOffView, assistantTools: () => waAssistant, sends: waSends, notes: waNotes }), ...(agentic ? [createWhatsAppCrm({ auth, proxy: agentic.crmProxy, log: log.child('wa-crm') })] : []), ...(extras.mounts ?? [])] })
   } catch (e) {
     await stopAll()

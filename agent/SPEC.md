@@ -3472,6 +3472,28 @@ Resources (a phone's tab says "Deps"). READ ONLY: no install button; an install 
   postgres; a system Node; Tailscale signed out; the DLL's version; the voices; the fix table covers every row), `pc-deps.test.ts` (kept a minute,
   fresh, a member, off, older build, liar, the route), `src/pc-control/deps-report.test.mjs`, `workspace-tabs.test.mjs`, `src/pages/phone-width.test.mjs`.
 
+## The Setup page's Run button (F-405, 2 Dec 2026, order o2bc5; shared/pc-setup-run.ts, pc-setup-run.ts, src/setup/RunStep.tsx)
+
+Shubham: "make those steps executable ... if I click Run/Execute, then on that machine it should automatically start". A Run button on the Setup steps that need no person.
+
+- **The fixed list** (`RUN_STEPS` in shared/pc-setup-run.ts) is the ONLY thing that ever runs: node-git-claude, chrome, github-cli, aws-cli, tailscale (Windows, winget; Claude Code also on Linux). A request carries a step id and a
+  confirmation token, never a command: the PC that runs a step looks the id up in ITS OWN copy of the table. Every sign-in, the app's own install, the firewall change and anything that
+  needs a sudo password stay by hand (`NOT_RUNNABLE` gives the one plain reason shown instead of a button). There is no Start button: the app that shows the page is already started.
+- **Where it runs**: on the PC whose agent gets the order. This PC: `/agent-api/pc-setup/pcs/<its id>/...`. Another PC: the Server forwards over the link on a `pc-setup-run-v1` stream
+  (one JSON line in of at most 4 KiB, one out; `answerOnce`'s shape with codes, as pc-build); the member accepts only from its own Server (`meta.from.id` = its hub) and only for the owner. An older member
+  says so ("update that PC first"); an off one says so; a member's answer is checked again by the Server (`cleanReply`).
+- **Routes** (a scoped mount only to get the caller; none for anyone but the owner): `GET /pcs/<id>/steps`, `POST /pcs/<id>/prepare {step}`, `POST /pcs/<id>/run {step, token}`,
+  `GET /pcs/<id>/runs/<run>?after=N`, `POST /pcs/<id>/runs/<run>/cancel`. Every one needs `requireCrmHuman` (a chat tool is refused, nobody signed in is refused) and the first owner's own id (SBSKRRT_ID).
+- **Two taps**: `prepare` returns the exact commands THIS PC would run (from its own table) and a single-use token (60 s, for that step and that session); `run` needs it.
+- **Running**: one run at a time on a PC (409 busy); one PowerShell (`-EncodedCommand`, so nothing is ever parsed by a command line) or `/bin/sh -c` per part, parts one after the other, stop at the first that
+  fails; no stdin; a cleaned environment (an allow-list, never the agent's own); 30 minutes at most; Cancel stops the exact process this PC started (no tree kill, never by name or port: an installer that
+  winget started may go on). Output stays in memory only (2000 lines or 256 KB, 400 characters a line, escapes and control characters removed, a carriage return redraws the line), polled with `after`.
+  Nothing it prints is written to disk or to the log (the log says only who, the step id and how it ended).
+- **Windows**: an installer that needs administrator rights makes Windows ask ON THAT PC ("allow this app?"): somebody there must say Yes; the step stays running until then or 30 minutes.
+- Tests: `pc-setup-run.test.ts` (a pretend spawner: nothing real ever runs in a test; the list, the command line, the environment, cleaning, prepare, two taps, owner, a run, failure, busy, cancel, cap, the ring,
+  the strict checks, the link, the routes), mutants: 35 of 37 killed, the two that live are checks that are repeated on purpose (the route's owner check, which perform repeats; the run's own system check, which prepare
+  did first).
+
 ## PC control's desktop tab, labelled "XFCE" (order o226e, 16 Nov 2026; the label is his word, order o6461; pc-desktop.ts, shared/pc-desktop.ts, src/pc-control/PcDesktopPanel.tsx)
 
 Shubham: "Now in the code next to screen hav3 xcfe please also the browser link i will see but i think there should be that also". The owner's tab right after Screen: a PC's own Linux desktop (XFCE through noVNC, order o851d on the Z800) inside the page, with "Open in a new tab" always beside it. Screen (RustDesk) is unchanged. These are Lead's and the Assistant's reading, not his words: its own tab, shown only where the desktop answers, and its own Settings › Access row `pc-desktop`, locked like Screen.

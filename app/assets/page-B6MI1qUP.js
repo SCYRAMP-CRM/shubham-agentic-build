@@ -1,0 +1,1 @@
+import{i as e}from"./navigation-CF9CPYSx.js";function t(){e(`/wpages`)}export{t as default};
