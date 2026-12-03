@@ -1612,6 +1612,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
   let replica: Replica = loadReplica()
   /** F-302 L4: the Server's state frame says it judges the person a member's terminal stream names (terminalJudgesPerson: 1); a member sends the claim only to a Server that said so (an older Server ignores it anyway). */
   let hubJudgesTerminal = false
+  /** F-406: the Server's state frame says it serves an Assistant's chat feed over the link (chatFeedThrough: 1); a member reads an Assistant's feed through it only from a Server that said so (an older one is read as before, from the member's own copy). */
+  let hubServesChatFeed = false
   /** `gen`: this subscription's generation (one more at each new stream), so a judgement or a freshness of an older one never counts for it. */
   let sub: { token: object; stream: Duplex; gen: number } | null = null
   let subGen = 0
@@ -3455,7 +3457,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
       const staffClasses = hubStaffClasses(list)
       classesPushed = classesFingerprint(staffClasses)
       // Orders of95c / o9ccb / ocf0e: staffTyping, the choice in force here, so the members type by the Server's choice (PC link only).
-      const state = { t: 'state', floors: list, staffClasses, staffTyping: staffTyping.get(), pcControl: controlRawAnswer(), defaults: chatDefaults.get(), orgDefault: orgDefault.copy(), where: whereAll(), last: lastAll(), marks: marksHere(), engineSwitchContinuity: { version: 1, failClosed: true, homePcPreparation: true }, terminalJudgesPerson: 1 }
+      const state = { t: 'state', floors: list, staffClasses, staffTyping: staffTyping.get(), pcControl: controlRawAnswer(), defaults: chatDefaults.get(), orgDefault: orgDefault.copy(), where: whereAll(), last: lastAll(), marks: marksHere(), engineSwitchContinuity: { version: 1, failClosed: true, homePcPreparation: true }, terminalJudgesPerson: 1, chatFeedThrough: 1 }
       for (const s of subs.values()) writeLine(s, state)
     }, 150)
     pushTimer.unref()
@@ -3639,6 +3641,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
     }
     if (raw.t === 'state' && Array.isArray(raw.floors)) {
       hubJudgesTerminal = raw.terminalJudgesPerson === 1
+      hubServesChatFeed = raw.chatFeedThrough === 1
       replica = {
         engineSwitchContinuity: isObject(raw.engineSwitchContinuity) && raw.engineSwitchContinuity.version === 1 && raw.engineSwitchContinuity.failClosed === true && raw.engineSwitchContinuity.homePcPreparation === true
           ? { version: 1, failClosed: true, homePcPreparation: true } : undefined,
@@ -3701,6 +3704,12 @@ export function createAgentic(o: AgenticOptions): Agentic {
     if (isStaffAssistant(agent) && sid) {
       const w = whereAll()[sid]
       if (w && w.id === team?.hub()?.id) return { sessionId: sid, started: false, resumed: false, engine: 'claude', on: w.name }
+    }
+    // F-406 (Shubham, 3 Dec 2026: "any one should be able to [use the] assistant on any pc as long as the devices are connected in the hub"): an Assistant (the first owner's, an owner's My Assistant) runs at its home and
+    // every other PC reaches it there. One already running on another PC is not a take-over question: this page follows it there (no lease, no stop, no copy of its conversation). Only an explicit take-over or "here" runs it here.
+    if (keepsAssistantHistory(agent) && !isStaffAssistant(agent) && sid && req.takeOver !== true && !req.here) {
+      const w = whereAll()[sid]
+      if (w && w.id !== self().id) return { sessionId: sid, started: false, resumed: false, engine: engineFor(agent), on: w.name }
     }
     const atHome = await resumeAtHome(floor, agent, sid, req)
     if (atHome) return atHome
@@ -4450,7 +4459,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
   async function resumeAtHome(floor: Floor, agent: FloorAgent, sid: string | null, req: OpenChatRequest): Promise<ChatOpened | null> {
     if (isPcControl(floor) && agent.homePc !== floor.targetPcId) throw pcControlError('pc-control-wrong-device', 'The saved home does not match this PC workspace.')
     if (req.here || mode() === 'alone') return null
-    const home = agent.homePc
+    // F-406: an Assistant with no home yet, opened from a member PC, is started where Assistants live, on the Server (its home from then on); never started here from a partial copy.
+    const home = agent.homePc || (mode() === 'member' && keepsAssistantHistory(agent) ? team?.hub()?.id : undefined)
     if (!home || home === self().id) return null
     const name = homeName(agent, home)
     // Running somewhere already (at its home, or started elsewhere): that is the take-over question, as before.
@@ -10698,6 +10708,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
       /^\/floors\/([^/]+)\/agents\/([^/]+)\/chat$/,
       ([id, agentId], r) => {
         const a = agentOf(floorOf(id), agentId)
+        // F-406: an Assistant's conversation is read where it lives. A member's own copy holds only the file the app bound; the Server knows the newer session it went on in (/clear, /resume), so the page is asked of the Server (the same pass-on as every other call, with the person).
+        if (assistantReadAtHub(id, a)) return toHub(r)
         const before = Number(r.query.get('before'))
         if (!a.sessionId || !Number.isFinite(before)) return { items: [], before: null }
         return chatFeeds.history(a.sessionId, before, Number(r.query.get('limit')) || undefined)
@@ -11448,6 +11460,9 @@ export function createAgentic(o: AgenticOptions): Agentic {
           })
         case 'terminal':
           return stream => serveTerminal(stream, from)
+        // F-406: a member's page reads an Assistant's chat feed here (serveChatFeed).
+        case 'chat-feed':
+          return stream => serveChatFeed(stream, from)
         case 'attach-put':
           return answer(raw => attachPutPeer(raw))
         case 'attach-get':
@@ -11747,13 +11762,97 @@ export function createAgentic(o: AgenticOptions): Agentic {
     ws.onClose(mirror.detach)
   }
 
+  /**
+   * F-406 (Shubham, 3 Dec 2026: "all other chats showing except the assistant"): on a member PC, is this chat an Assistant that lives elsewhere (the Server, or any PC but this one), so its conversation is read there? Not a chat made on this PC, not one
+   * running here, not one whose home is this PC (this PC wrote its file), not an older Server (it never said it serves the feed: the member's own copy is read as before). An ordinary chat is never read through (its copy is kept up by the mirror).
+   */
+  function assistantReadAtHub(floorId: string, agent: FloorAgent, sid: string | null = agent.sessionId): boolean {
+    if (mode() !== 'member' || !keepsAssistantHistory(agent) || isLocalFloor(floorId) || agent.homePc === self().id) return false
+    return hubServesChatFeed && !(sid && chats.info(sid))
+  }
+
+  /**
+   * F-406: a member's page's chat socket for an Assistant, opened on the Server (op 'chat-feed') and passed line for line: its messages are the Server's own (chatFeeds.attach there). With the Server out of reach the socket is closed
+   * with the words, so the page shows the link down and tries again: never this PC's older copy as if it were all there is.
+   */
+  function relayChatFeed(sid: string, ws: WsSocket, caller: Caller) {
+    const link = team?.hub()?.link ?? null
+    if (!link) return ws.close(1013, "The Server can't be reached from this PC right now, and the Assistant's conversation is read there.")
+    let stream: Duplex | null = null
+    let closed = false
+    ws.onText(() => {})
+    ws.onClose(() => {
+      closed = true
+      stream?.destroy()
+    })
+    link.open({ op: 'chat-feed' }).then(
+      s => {
+        if (closed) return void s.destroy()
+        stream = s
+        writeLine(s, { sessionId: sid, ...terminalClaimLine(caller, access.isAdmin(caller)) })
+        readLines(s, v => {
+          // The Server said no, and why: closed with its words (1008: the page does not ask again).
+          if (isObject(v) && typeof v.refused === 'string') return ws.close(1008, v.refused.slice(0, 120))
+          if (!isObject(v) || typeof v.m !== 'string') return
+          try {
+            ws.sendText(v.m)
+          } catch {
+            // the page went; its close ends the stream
+          }
+        })
+        s.on('close', () => {
+          if (!closed) ws.close(1012, `The link to ${link.name} closed`)
+        })
+      },
+      (e: unknown) => ws.close(1013, `${link.name} didn't open the conversation: ${message(e)}`),
+    )
+  }
+
+  /**
+   * F-406: the Server's end of relayChatFeed: ONE Assistant's chat feed (read only), for the person the member's page names (the claim of member-terminal.ts, judged here as a terminal stream is). Only an Assistant's session, only for a person
+   * who may see that chat (terminalRights.view); asked again at every floors change and when the person goes (watch, auth.track), as the hub's own sockets are. A stream without a usable claim, or for any other chat, is ended, nothing sent.
+   */
+  function serveChatFeed(stream: Duplex, from: { id: string; name: string }) {
+    let started = false
+    let detach: (() => void) | null = null
+    const ended = () => {
+      detach?.()
+      stream.end()
+    }
+    const refuse = (words: string) => {
+      writeLine(stream, { refused: words })
+      ended()
+    }
+    stream.on('close', () => detach?.())
+    readLines(stream, raw => {
+      if (started || !isObject(raw)) return
+      started = true
+      const sid = typeof raw.sessionId === 'string' ? raw.sessionId : ''
+      const at = UUID_RE.test(sid) ? bySession(sid) : null
+      if (!at || !keepsAssistantHistory(at.agent)) return refuse("That isn't an Assistant's conversation.")
+      const claim = terminalClaimOf(raw, { admins: o.auth?.admins() ?? [], ownerPc: ownerPcs.has(from.id) })
+      if (claim.kind === 'none') return refuse("The Server could not check which person this page is for, so it does not show the Assistant's conversation here. Sign in on this page, or have the owner mark this PC as his.")
+      const caller = claim.caller
+      if (!terminalRights(sid, caller).view) return refuse("That chat isn't yours.")
+      // The person-door table of a person's own Assistant, as wsAllow asks it of the chat feed socket.
+      if (isPersonAssistant(at.agent) && !access.isAdmin(caller) && personSocketOf('/chat') !== 'allow') return refuse(PERSON_DOOR_REFUSED)
+      watch(sid, caller, { sendText: () => {}, onText: () => {}, onClose: cb => void stream.on('close', cb), close: () => ended() } as WsSocket)
+      const untrack = caller.person ? o.auth?.track(caller, () => ended()) : undefined
+      if (untrack) stream.once('close', untrack)
+      detach = chatFeeds.attach(sid, m => writeLine(stream, { m: JSON.stringify(m) }))
+    })
+  }
+
   /** F-050: the chat view's feed for one session (chatview.ts): the end of its conversation, then what it grows by. */
-  function chatSocket(query: URLSearchParams) {
+  function chatSocket(query: URLSearchParams, caller: Caller = OPEN) {
     const sid = query.get('session') ?? ''
     // Stage 1 (o400b): a page that knows the `claude` message asks for it (&claude=1); every other page gets the feed exactly as before.
     const claude = query.get('claude') === '1'
     return (ws: WsSocket) => {
       if (!UUID_RE.test(sid)) return ws.close(1008, 'Expected ?session=<the chat id>')
+      // F-406: an Assistant's feed is the Server's, over the link (never this PC's older copy dressed up as the whole conversation).
+      const at = bySession(sid)
+      if (at && !claude && assistantReadAtHub(at.floor.id, at.agent, sid)) return relayChatFeed(sid, ws, caller)
       const detach = chatFeeds.attach(sid, m => ws.sendText(JSON.stringify(m)), { claude })
       ws.onText(() => {})
       ws.onClose(detach)
@@ -12096,7 +12195,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
       if (rest === '/chat')
         return (ws, caller) => {
           watch(query.get('session') ?? '', caller ?? OPEN, ws)
-          chatSocket(query)(ws)
+          chatSocket(query, caller ?? OPEN)(ws)
         }
       // Order o355e: a member PC passes its pages on to the Server's bridge (the Assistant's ui tools run there); the Server keeps its own.
       if (rest === '/ui') return (ws, caller) => (mode() === 'member' ? relayUiPage(ws, caller ?? OPEN) : ui.socket()(ws, uiWho(caller ?? OPEN)))
