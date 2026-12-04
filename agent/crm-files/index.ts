@@ -16,6 +16,7 @@ import { createCrmUploads, type CrmUploads } from './uploads.ts'
 import { createPinsHost, type PinsHost } from './pins-host.ts'
 import { createLocalSync, type LocalSync } from './local-sync.ts'
 import { createByteCache } from './byte-cache.ts'
+import { createSyncLog } from './sync-log.ts'
 
 // F-126: the CRM files module of the agent: the tree and its changes (service.ts), the page's routes (routes.ts), and the mount of this PC. On Windows the mount is crm-fs.exe through
 // WinFsp (mount-win.ts); on Linux the Linux agent brings its own driver (a loopback WebDAV that GNOME's gvfs mounts) and passes it in as `mountDriver`; anywhere else it says it is not
@@ -132,7 +133,9 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
   // o4fb7: the files' bytes kept on this PC (<state>/crm-cache, 5 GB unless crm-cache.json says {"maxGb": n}): a file opened again comes from the disk, and the in-app drive's
   // ranges come from one download. The old way (every read to the CRM) is kept: the file crm-cache.off in this folder, read at the agent's start.
   const bytes = existsSync(path.join(o.dir, BYTES_CACHE_OFF_FILE)) ? null : createByteCache({ dir: path.join(o.dir, 'crm-cache'), maxBytes: () => bytesCacheMaxBytes(o.dir), log: o.log })
-  const service = createCrmFiles({ client, mountDriver: driver, usersFolder, usersFiles: () => usersSetting.get(), spoolDir: path.join(o.dir, 'crm-spool'), openFolder: openFolderHere, log: o.log, maxUpload: () => uploadsRef?.maxSize() ?? CRM_FILES_MAX_UPLOAD, downloadVia: downloadViaFile(o.dir), pins: () => pinsRef, marketingFolder: marketingFolderFile(o.dir), bytes, sizesFile: path.join(o.dir, 'crm-sizes.json') })
+  // F-415: what is syncing now and what has synced (this PC's own; the Sync tab of /drive reads it through GET sync/log, owner only): <state>/crm-sync-log.json.
+  const syncLog = createSyncLog({ file: path.join(o.dir, 'crm-sync-log.json'), log: o.log })
+  const service = createCrmFiles({ client, mountDriver: driver, usersFolder, usersFiles: () => usersSetting.get(), spoolDir: path.join(o.dir, 'crm-spool'), syncLog, openFolder: openFolderHere, log: o.log, maxUpload: () => uploadsRef?.maxSize() ?? CRM_FILES_MAX_UPLOAD, downloadVia: downloadViaFile(o.dir), pins: () => pinsRef, marketingFolder: marketingFolderFile(o.dir), bytes, sizesFile: path.join(o.dir, 'crm-sizes.json') })
   serviceRef = service
   const pins = createPinsHost({ dir: path.join(o.dir, 'crm-pins'), tree: () => service.pinTree(), fetchBytes: (id, start, length) => service.fileBytes(id, start, length), log: o.log })
   pinsRef = pins
@@ -193,6 +196,7 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
       await uploads.close().catch(() => undefined)
       await pins.close().catch(() => undefined)
       await service.spool?.close().catch(() => undefined)
+      syncLog.close()
       await driveClosing
       // o4fb7: last, once the drive no longer reads from it: the bytes cache writes its index now (and nothing after).
       bytes?.close()

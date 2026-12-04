@@ -24,6 +24,7 @@ import { crmCooldown } from '../claude/crm-cooldown.ts'
 import { createIgnoreRules, type IgnoreRules } from './ignore-rules.ts'
 import { createRemovedIndex, type RemovedProject } from './removed.ts'
 import { createSpool, type Spool } from './spool.ts'
+import { track, type SyncLog } from './sync-log.ts'
 import { versionToken, type PinItem } from './offline-pins.ts'
 import { findFiles, type FindAsk, type FindResult } from './find.ts'
 import type { PinsHost } from './pins-host.ts'
@@ -94,6 +95,8 @@ export interface CrmFilesOptions {
    * o6e65 (S5): where saves made through a drive are kept (spooled) until the CRM has them. Left out = no spool: a save through a drive goes to the CRM directly, as before. Tests give a made-up folder.
    */
   spoolDir?: string
+  /** F-415: the sync log (sync-log.ts): every upload this service makes is recorded in it. Left out = nothing is recorded. */
+  syncLog?: SyncLog | null
   /** S5: the spool's own timings and cap (tests). */
   spool?: { retryMs?: number[]; maxBytes?: number; autoStart?: boolean; reconsiderMs?: number }
   /** S5: opens a folder in the PC's file manager (the "Open the folder" button). Left out = the button says it is not supported here. */
@@ -321,6 +324,8 @@ export interface CrmFilesService {
   save: ((a: { parent: string; name: string; type: string; target?: string | null; body?: Readable; /** S9b: a finished file moved into the spool instead of a stream. */ from?: string; size: number }) => Promise<{ how: 'new' | 'version'; entry: CrmSpoolEntry }>) | null
   /** S5: the saves kept on this PC until the CRM has them (null when there is no spool). */
   spool: Spool | null
+  /** F-415: what is syncing now and what has synced (null when this agent keeps no log). */
+  syncLog?: SyncLog | null
   /** S6: the projects whose access was removed (null when there is no spool). */
   lostAccess: { list(): RemovedProject[]; dismiss(id: string): boolean } | null
   /** ocbbf: "Keep on this PC" (null when this agent keeps none). */
@@ -1808,6 +1813,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
   const service: CrmFilesService = {
     mount,
     spool,
+    syncLog: o.syncLog ?? null,
     lostAccess: removedIndex ? { list: () => removedIndex.list(), dismiss: id => removedIndex.dismiss(id) } : null,
     get keep() {
       return o.pins?.() ?? null
@@ -2086,8 +2092,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
         const pn = await nodeOf(parent)
         await needRight(pn, 'upload', 'add files')
         await needFree(parent, name)
-        const sent = await pushToDrive(name, type, stream, size, personal ? usersShare() : true)
-        return await recordNew(parent, name, type, size, sent)
+        return await track(o.syncLog, { direction: 'up', name, folder: pn.name, size }, async () => recordNew(parent, name, type, size, await pushToDrive(name, type, stream, size, personal ? usersShare() : true)))
       } catch (e) {
         discard(stream, size)
         throw e
@@ -2100,8 +2105,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
         if (name) needName(name)
         const { f, node } = await findFile(id)
         await needRight(node, 'version', 'save a new version of this file')
-        const sent = await pushToDrive(name || f.fileName, type || f.fileType || '', stream, size, id.startsWith('ufile:') ? usersShare() : true)
-        return await recordVersion(id, type, size, sent)
+        return await track(o.syncLog, { direction: 'up', name: name || f.fileName, folder: '', size }, async () => recordVersion(id, type, size, await pushToDrive(name || f.fileName, type || f.fileType || '', stream, size, id.startsWith('ufile:') ? usersShare() : true)))
       } catch (e) {
         discard(stream, size)
         throw e

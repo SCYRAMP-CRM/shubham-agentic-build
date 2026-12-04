@@ -117,8 +117,9 @@ export function createWinDav(o: WinDavOptions) {
 
   async function listen(): Promise<void> {
     secret = randomBytes(24).toString('base64url')
-    const dav = createCrmDav({ service: o.service, names: 'windows', deleteStatus: 423, log: o.log })
     const prefix = `/${secret}`
+    // The secret path part is taken off each request's own address below; Windows sends it back in the Destination of a rename or a move, so the handler takes it off there too (the rename bug of 4 Dec 2026).
+    const dav = createCrmDav({ service: o.service, names: 'windows', deleteStatus: 423, log: o.log, prefix })
     server = http.createServer((req, res) => {
       const host = String(req.headers.host ?? '')
       if (host !== `127.0.0.1:${port}` || req.headers.origin !== undefined) {

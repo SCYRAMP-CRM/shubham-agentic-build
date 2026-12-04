@@ -6,6 +6,7 @@ import { requireCrmHuman } from '../agentic/human-session.ts'
 import type { Auth } from '../auth/index.ts'
 import type { Caller } from '../auth/types.ts'
 import { CRM_DRIVER_CHOICES, CRM_FILES_BASE, CRM_FILES_REASONS, CRM_REVEALS, CRM_USERS_FILES, type CrmUsersFiles, type CrmUsersSettings, type CrmFilesErrorCode, type CrmRemovedProject, type CrmSpool, type CrmUploadSettingsChange, type CrmUploadStart } from '../../shared/crm-files.ts'
+import { emptySyncView } from '../../shared/crm-sync.ts'
 import { CrmFilesError, type CrmFilesService } from './service.ts'
 import type { CrmUploads } from './uploads.ts'
 import type { LocalSync } from './local-sync.ts'
@@ -103,6 +104,8 @@ const METHODS: Record<string, string[]> = {
   'pins/drop-kept': ['POST'],
   // oe86a: this PC's synced CRM folder (local-sync.ts): how it stands, and a sync now.
   sync: ['GET'],
+  // F-415: what is syncing now and what has synced (the Sync tab). Owner only: it is not one of STAFF_NAMES, so another signed-in person is refused above.
+  'sync/log': ['GET'],
   'sync/now': ['POST'],
   'sync/settings': ['POST'],
   'sync/open': ['POST'],
@@ -233,6 +236,8 @@ export function crmFilesMount(pcSvc: CrmFilesService, uploads?: CrmUploads, sync
             case 'sync':
               if (!sync) throw new CrmFilesError(404, 'notfound', 'This agent keeps no synced folder.')
               return send(res, 200, sync.status())
+            case 'sync/log':
+              return send(res, 200, svc.syncLog?.view() ?? emptySyncView())
             case 'sync/now':
               if (!sync) throw new CrmFilesError(404, 'notfound', 'This agent keeps no synced folder.')
               return send(res, 200, await sync.now())

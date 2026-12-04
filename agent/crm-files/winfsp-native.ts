@@ -21,9 +21,22 @@ import { byName, createFsAnswers, dirInfoOf, DIR_INFO_HEADER, FILE_INFO_BYTES, f
 
 export const WINFSP_DLL = 'C:\\Program Files (x86)\\WinFsp\\bin\\winfsp-x64.dll'
 const VOLUME_PARAMS_BYTES = 504
-// Flags bits (Fsp.Interop.VolumeParams): CasePreservedNames 1, UnicodeOnDisk 2, ReadOnlyVolume 9
-const FLAGS = (1 << 1) | (1 << 2)
-const READ_ONLY_FLAG = 1 << 9
+/**
+ * The bits of the Flags word of the volume parameters (offset 36), named after WinFsp's own header: winfsp/winfsp, inc/winfsp/fsctl.h, FSP_FSCTL_VOLUME_PARAMS (checked 4 Dec 2026):
+ * CasePreservedNames 1, UnicodeOnDisk 2, ReadOnlyVolume 9, UmFileContextIsUserContext2 16 ("user mode: FileContext parameter is UserContext2"), UmFileContextIsFullContext 17 (NOT used here).
+ */
+export const VOLUME_FLAG_BITS = { casePreservedNames: 1, unicodeOnDisk: 2, readOnlyVolume: 9, umFileContextIsUserContext2: 16 } as const
+
+/**
+ * Bit 16 is what makes the FileContext of every callback belong to ONE HANDLE. Without it WinFsp keeps the context of a FILE (the one the FIRST Open made) and gives that same value to the callbacks of
+ * every later handle on that file or folder; the table below deletes a context at Close, so the Close of a second handle (a preview, an antivirus scan, `ls` statting the folder it is listing) deleted
+ * the context the first handle was still using, and its next Read or ReadDirectory failed with "No such file or directory" for good (found by the F-418 proof, 4 Dec 2026: three readers of one file failed
+ * 99.7 % of their reads; a folder of more than 400 entries, which takes a second ReadDirectory call, ended its listing with an error).
+ */
+export function volumeFlags(readOnly: boolean): number {
+  const b = VOLUME_FLAG_BITS
+  return (1 << b.casePreservedNames) | (1 << b.unicodeOnDisk) | (1 << b.umFileContextIsUserContext2) | (readOnly ? 1 << b.readOnlyVolume : 0)
+}
 // What the callbacks of a change are told: GrantedAccess bits that write, CreateOptions' directory bit, Cleanup's delete bit.
 const WRITE_ACCESS = 0x2 | 0x4 // FILE_WRITE_DATA | FILE_APPEND_DATA
 const FILE_DIRECTORY_FILE = 0x1
@@ -65,12 +78,18 @@ export async function mountNative(o: NativeMountOptions): Promise<NativeMount> {
   const view = (ptr: unknown, len: number) => Buffer.from(koffi.view(ptr as never, len))
   const address = (ptr: unknown) => Number(koffi.address(ptr as never))
   const answers = createFsAnswers(o.ops)
-  /** One open file: its path as WinFsp last gave it, its entry, and (S9b) the agent's save session when it was opened to be written. */
+  /** One open HANDLE (WinFsp gives each handle its own context only because of volumeFlags bit 16): its path as WinFsp last gave it, its entry, and (S9b) the agent's save session when it was opened to be written. */
   type Context = { path: string; entry: FsEntry; sid: number; released: boolean }
   const contexts = new Map<number, Context>()
   const writes = o.ops.writes
   let nextContext = 1
   const label = Buffer.from((o.label ?? VOLUME.label).slice(0, 31), 'utf16le')
+
+  /** A rename was made: the path held by every OTHER open handle on that file follows it (Windows paths ignore case). A folder with files open inside cannot be renamed by Windows, so there is no inside-a-folder case. */
+  const renamePaths = (from: string, to: string) => {
+    const f = from.toLowerCase()
+    for (const x of contexts.values()) if (x.path.toLowerCase() === f) x.path = to
+  }
 
   // Each callback: never throws into WinFsp (an exception becomes an I/O error), never answers a write with success.
   const guard = <A extends unknown[]>(name: string, fn: (...a: A) => number, failure: number = NT.IO_DEVICE_ERROR) =>
@@ -349,6 +368,8 @@ export async function mountNative(o: NativeMountOptions): Promise<NativeMount> {
         const c = contexts.get(address(ctx))
         if (!c || !writes) return NT.MEDIA_WRITE_PROTECTED
         writes.rename(name, newName, replace !== 0)
+        // every OTHER handle open on the renamed file (or inside the renamed folder) goes on under its new name: with a context per handle each one holds its own path (C2 of Agent 14's read)
+        renamePaths(name, newName)
         c.path = newName
         return NT.SUCCESS
       }),
@@ -390,7 +411,7 @@ export async function mountNative(o: NativeMountOptions): Promise<NativeMount> {
   params.writeBigUInt64LE(filetime(0), 8)
   params.writeUInt32LE(0x43524d46, 16) // serial "CRMF"
   params.writeUInt32LE(2000, 32) // FileInfoTimeout (ms): the CRM tree is cached by the agent
-  params.writeUInt32LE(FLAGS | (answers.readOnly ? READ_ONLY_FLAG : 0), 36)
+  params.writeUInt32LE(volumeFlags(answers.readOnly), 36)
   Buffer.from('CRMFILES', 'utf16le').copy(params, 424)
 
   const out: unknown[] = [null]

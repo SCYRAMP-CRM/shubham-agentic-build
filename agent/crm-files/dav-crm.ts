@@ -27,6 +27,15 @@ export interface CrmDavOptions {
   /** o6e65: the status a DELETE answers (default 403). Windows' client treats 403 as advice and fakes a local delete; the old app used 423 Locked there, which it shows as an error. */
   deleteStatus?: number
   service(): CrmFilesService | null
+  /**
+   * A path part in FRONT of /crm that the server in front of this handler takes off a request's own address (the built-in WebDAV's secret path part: /<secret>/crm/...). Windows sends it back inside the
+   * Destination header of a MOVE or COPY, which this handler reads too: it is taken off there as well. Without it every rename on that drive was refused with 400 "That is not on the CRM drive".
+   */
+  prefix?: string
+  /** The clock for the once-a-minute limit of the refusal log lines (tests). */
+  now?: () => number
+  /** How long a rename of a save that is going up right now waits for it to arrive in the CRM (ms, default 20000; tests). */
+  sentWaitMs?: number
   /** The time used for folders the CRM gives no time (the root, a category): fixed, so a file manager does not think they changed. */
   started?: number
   /** o4fb7: how long a folder's listing is kept while the service's view of the tree is the same (ms, default 4000; 0 = never kept). */
@@ -129,12 +138,15 @@ export function partsOf(pathname: string): string[] | null {
 
 const hrefOf = (parts: string[], dir: boolean) => `${CRM_DAV_BASE}/${parts.map(encodeURIComponent).join('/')}${dir && parts.length ? '/' : ''}`
 
-function destinationParts(header: string | undefined): string[] {
+function destinationParts(header: string | undefined, prefix?: string): string[] {
   if (!header) throw new CrmFilesError(400, 'badname', 'No Destination.')
   let p = header
   const m = /^[a-z][a-z0-9+.-]*:\/\/[^/]*(\/.*)?$/i.exec(header)
   if (m) p = m[1] ?? '/'
-  const parts = partsOf(p.split('?')[0])
+  p = p.split('?')[0]
+  // the path part the server in front has already taken off the request's own address is taken off the Destination too
+  if (prefix && (p === prefix || p.startsWith(`${prefix}/`))) p = p.slice(prefix.length) || '/'
+  const parts = partsOf(p)
   if (!parts) throw new CrmFilesError(400, 'badname', 'That is not on the CRM drive.')
   return parts
 }
@@ -163,7 +175,28 @@ function slice(start: number, end: number): Transform {
   })
 }
 
+/** The fixed sentence a refusal was answered with. Every `send(res, code, '...')` of this file passes a fixed sentence, none holds a name: the refusal log line may repeat it. */
+const sentWords = new WeakMap<ServerResponse, string>()
+
+/** What the log says for a CRM files error (plain words by its code: the error's own message can repeat a file's name, so it is never logged). */
+const WORDS_OF_CODE: Record<string, string> = {
+  conflict: 'the name is already used there',
+  forbidden: 'the CRM does not allow that here',
+  badname: 'the name is not allowed',
+  notfound: 'it was not found',
+  nodelete: 'nothing is deleted here',
+  'crm-down': 'the CRM did not answer',
+  'crm-signin': 'this PC is not signed in to the CRM',
+  toolarge: 'the file is too large',
+  unsupported: 'that is not supported',
+  failed: 'the CRM refused it',
+}
+
+/** The methods whose refusal or failure is written to the log (a reading that fails is not: Explorer asks about many names that are not there). */
+const LOGGED = new Set(['PUT', 'MKCOL', 'MOVE', 'COPY', 'DELETE'])
+
 function send(res: ServerResponse, code: number, msg = '', headers: Record<string, string | number> = {}) {
+  if (code >= 400 && msg) sentWords.set(res, msg)
   res.writeHead(code, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(msg), ...headers })
   res.end(msg)
 }
@@ -193,6 +226,20 @@ export function createCrmDav(o: CrmDavOptions) {
   const sideBytes = () => [...sides.values()].reduce((n, s) => n + s.bytes.length, 0)
   const locks = new Map<string, { token: string; owner: string; timeout: number }>()
   const win = o.names === 'windows'
+  // A refused or failed change is logged once a minute per kind (the method, the status and the words), with how many like it were not repeated. Never a name, a path or the secret.
+  const lastSaid = new Map<string, { at: number; skipped: number }>()
+  function noteRefusal(method: string, status: number, words: string): void {
+    const key = `${method} ${status} ${words}`
+    const t = (o.now ?? Date.now)()
+    const before = lastSaid.get(key)
+    if (before && t - before.at < 60_000) {
+      before.skipped++
+      return
+    }
+    if (lastSaid.size > 200) lastSaid.clear()
+    lastSaid.set(key, { at: t, skipped: 0 })
+    o.log?.warn(`crm drive: ${method} was refused (${status}): ${words}${before && before.skipped > 0 ? ` (${before.skipped} like it in the last minute not repeated)` : ''}`)
+  }
   const kidsOf = (children: CrmNode[]) => (win ? namesOf(children, legalWindowsName, true) : namesOf(children))
 
   const pendingNewIn = (parentId: string): CrmSpoolEntry[] => o.service()?.spool?.pendingIn(parentId) ?? []
@@ -215,6 +262,19 @@ export function createCrmDav(o: CrmDavOptions) {
     if (listings.size > 2_000) listings.clear()
     listings.set(id, v)
     return v
+  }
+
+  /** The requests that have already waited for their save to arrive (a rename waits once). */
+  const retried = new WeakSet<IncomingMessage>()
+  /** Waits (a few seconds at most) until the spool no longer holds this save: it is in the CRM. False when it is still there, or was refused. */
+  async function sentWithin(id: string): Promise<boolean> {
+    const until = Date.now() + (o.sentWaitMs ?? 20_000)
+    for (;;) {
+      const e = o.service()?.spool?.list().find(x => x.id === id)
+      if (!e) return true
+      if (e.state === 'refused' || e.state === 'ignored' || Date.now() >= until) return false
+      await new Promise(r => setTimeout(r, 100))
+    }
   }
 
   async function find(parts: string[]): Promise<Found> {
@@ -432,7 +492,7 @@ export function createCrmDav(o: CrmDavOptions) {
         }
         const how = await save(parent, name, f.kind === 'node' ? f.node : null, req, size)
         if (f.kind === 'side') sides.delete(sideKey(parent.id, name))
-        o.log?.info(isPersonalId(parent.id) ? `crm drive: ${how === 'version' ? 'a new version of' : 'a new file'} in the Users folder` : `crm drive: ${how === 'version' ? 'a new version of' : 'a new file'} "${name}"`)
+        o.log?.info(isPersonalId(parent.id) ? `crm drive: ${how === 'version' ? 'a new version of a file' : 'a new file'} in the Users folder` : `crm drive: ${how === 'version' ? 'a new version of' : 'a new file'} "${name}"`)
         return send(res, how === 'version' || f.kind === 'spooled' ? 204 : 201)
       }
 
@@ -465,7 +525,7 @@ export function createCrmDav(o: CrmDavOptions) {
       case 'MOVE':
       case 'COPY': {
         const from = await find(parts)
-        const toParts = destinationParts(req.headers.destination as string | undefined)
+        const toParts = destinationParts(req.headers.destination as string | undefined, o.prefix)
         if (toParts.length === 0) return send(res, 403, 'Not onto the top of the drive.')
         const to = await find(toParts)
         if (from.kind === 'none') return send(res, 404, 'Not found.')
@@ -494,7 +554,16 @@ export function createCrmDav(o: CrmDavOptions) {
           if (isSideName(toName)) return send(res, 403, 'A CRM file is not renamed to a name programs use for their own files.')
           if (to.kind === 'side') sides.delete(sideKey(toParent.id, toName))
           const ok = svc().spool?.rename(from.entry.id, { parent: toParent.id, name: toName, project: toParent.name })
-          if (!ok) return send(res, 409, 'That save is going up to the CRM right now. Try again in a moment.')
+          if (!ok) {
+            // A save that is going up RIGHT NOW cannot be renamed in the spool. Nothing is lost by waiting for it: when the CRM has it, the same rename is made on the CRM's own file (once).
+            const now = svc().spool?.list().find(e => e.id === from.entry.id)
+            if (now?.state === 'sending' && !retried.has(req) && (await sentWithin(from.entry.id))) {
+              retried.add(req)
+              listings.clear()
+              return handle(req, res)
+            }
+            return send(res, 409, now && (now.state === 'refused' || now.state === 'ignored') ? 'That save is kept on this PC and the CRM has not taken it. It cannot be renamed until it is sent (see the drive page).' : 'That save is still going up to the CRM. Try again in a moment.')
+          }
           return send(res, 201)
         }
         const n = from.node
@@ -549,14 +618,21 @@ export function createCrmDav(o: CrmDavOptions) {
     // o4fb7: a change made through here drops the kept listings at once (the service's generation changes too; this is the belt to its braces).
     const changes = !['GET', 'HEAD', 'PROPFIND', 'OPTIONS', 'LOCK', 'UNLOCK'].includes((req.method ?? 'GET').toUpperCase())
     if (changes) listings.clear()
+    const method = (req.method ?? 'GET').toUpperCase()
     try {
       await handle(req, res)
       if (changes) listings.clear()
+      // a refusal the handler answered itself (the plain nothing-is-deleted refusal of a delete is the delete's own line, not repeated here)
+      if (LOGGED.has(method) && res.statusCode >= 400) {
+        const words = sentWords.get(res) ?? 'no reason was given'
+        if (!(method === 'DELETE' && words === CRM_FILES_REASONS.noDelete)) noteRefusal(method, res.statusCode, words)
+      }
     } catch (e) {
       if (changes) listings.clear()
       const x = e as { status?: unknown; code?: unknown }
       const known = e instanceof CrmFilesError || (typeof x.status === 'number' && typeof x.code === 'string')
       const code = known ? (x.code === 'nodelete' ? 403 : (x.status as number)) : 500
+      if (LOGGED.has(method)) noteRefusal(method, code, known ? (WORDS_OF_CODE[String(x.code)] ?? 'the CRM refused it') : 'something failed on this PC')
       const msg = known && e instanceof Error ? e.message : 'The CRM files could not do that.'
       if (!known) o.log?.warn(`crm drive: ${e instanceof Error ? e.message : String(e)}`)
       if (!res.headersSent) send(res, code, msg)

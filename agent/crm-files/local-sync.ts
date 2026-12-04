@@ -32,6 +32,7 @@ import {
 } from './local-sync-plan.ts'
 import type { PinsHost } from './pins-host.ts'
 import type { CrmFilesService } from './service.ts'
+import { track, type SyncTransfer } from './sync-log.ts'
 
 // oe86a: this PC's synced CRM folder (see local-sync-plan.ts for the rules). The folder is a plain one on the PC's own disk, so it is there, at disk speed, whether the app runs or
 // not; while the agent runs this keeps it in step with the CRM both ways, through the CRM files service the drive uses (its rights, its names, its uploads, Google Drive for big
@@ -346,12 +347,19 @@ export function createLocalSync(o: LocalSyncOptions): LocalSync {
       return to
     }
 
+    /** F-415: a download is recorded in the sync log (what is syncing now, and the history); a fault in the log never fails the sync. */
+    function fetchToTmp(pl: Placed) {
+      const at = pl.rel.lastIndexOf('/')
+      return track(svc!.syncLog, { direction: 'down', name: pl.rel.slice(at + 1), folder: at < 0 ? '' : pl.rel.slice(0, at), size: pl.size }, t => fetchTo(pl, t))
+    }
+
     /** The CRM's bytes into .crm-sync/tmp, counted and hashed; a file over the cap (not kept) stops there. */
-    async function fetchToTmp(pl: Placed): Promise<{ tmp: string; size: number; sha256: string } | { big: number | null }> {
+    async function fetchTo(pl: Placed, rec: SyncTransfer | null): Promise<{ tmp: string; size: number; sha256: string } | { big: number | null }> {
       const r = await svc!.file(pl.id)
       const cap = kept(pl) ? Number.POSITIVE_INFINITY : capBytes
       if (r.size !== null && r.size > cap) {
         r.stream.destroy()
+        rec?.cancel()
         return { big: r.size }
       }
       if ((await freeBytes(root).catch(() => Number.POSITIVE_INFINITY)) - (r.size ?? 0) < reserve) {
@@ -365,6 +373,7 @@ export function createLocalSync(o: LocalSyncOptions): LocalSync {
       const meter = new Transform({
         transform(c: Buffer, _e, cb) {
           n += c.length
+          rec?.progress(n)
           if (n > cap) {
             over = true
             return cb(new SyncError('over the size cap'))
@@ -377,7 +386,10 @@ export function createLocalSync(o: LocalSyncOptions): LocalSync {
         await pipeline(r.stream, meter, createWriteStream(tmp))
       } catch (e) {
         await rm(tmp, { force: true }).catch(() => undefined)
-        if (over) return { big: null }
+        if (over) {
+          rec?.cancel()
+          return { big: null }
+        }
         throw e
       }
       if (r.size !== null && n < r.size) {
