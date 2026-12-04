@@ -5,6 +5,7 @@ import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { CRM_FILES_MAX_UPLOAD, CRM_FILES_REASONS, type CrmNode, type CrmSpoolEntry } from '../../shared/crm-files.ts'
 import { driveType } from '../drive/mime.ts'
+import { isPersonalId } from './personal-log.ts'
 import { CrmFilesError, type CrmFilesService } from './service.ts'
 
 // F-126 (Linux): the CRM files as WebDAV, for GNOME's gvfs (`gio mount dav://127.0.0.1:<port>/crm/`). It runs inside the agent and calls the CRM files service directly
@@ -66,7 +67,11 @@ export function legalWindowsName(name: string): string {
   return n === '' ? '_' : n
 }
 
-const idTail = (id: string) => (id.split(':').pop() ?? id).replace(/[^A-Za-z0-9]/g, '').slice(0, 8) || 'x'
+/** n characters of a node's id for a name that must be told apart: the first n of the old ids; for an item of the Users folder the LAST n (the CRM's ids there are time-ordered, so their start repeats for a minute, their end is random). */
+const idTail = (id: string, n = 8) => {
+  const t = (id.split(':').pop() ?? id).replace(/[^A-Za-z0-9]/g, '')
+  return (isPersonalId(id) ? t.slice(Math.max(0, t.length - n)) : t.slice(0, n)) || 'x'
+}
 
 /** The children under their names on the drive: legal, and unique (the first by id keeps the name, the others get " (<id>)" before the extension). */
 export function namesOf(children: CrmNode[], legal: (name: string) => string = legalName, foldCase = false): Map<string, CrmNode> {
@@ -80,6 +85,8 @@ export function namesOf(children: CrmNode[], legal: (name: string) => string = l
     groups.set(key, [...(groups.get(key) ?? []), c])
   }
   const out = new Map<string, CrmNode>()
+  // Every name that is shown, kept apart: a name made for a second one is never equal to another's (V1: a name that is made longer until it is free).
+  const taken = new Set(groups.keys())
   for (const [key, list] of groups) {
     const n = shown.get(key) ?? key
     const sorted = [...list].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
@@ -90,7 +97,13 @@ export function namesOf(children: CrmNode[], legal: (name: string) => string = l
       const dot = c.isFolder ? -1 : own.lastIndexOf('.')
       const stem = dot > 0 ? own.slice(0, dot) : own
       const ext = dot > 0 ? own.slice(dot) : ''
-      out.set(`${stem} (${idTail(c.id)})${ext}`, c)
+      const keyOf = (s: string) => (foldCase ? s.toLowerCase() : s)
+      let more = 8
+      let made = `${stem} (${idTail(c.id, more)})${ext}`
+      while (taken.has(keyOf(made)) && more < 64) made = `${stem} (${idTail(c.id, ++more)})${ext}`
+      for (let k = 2; taken.has(keyOf(made)); k++) made = `${stem} (${idTail(c.id, 64)}-${k})${ext}`
+      taken.add(keyOf(made))
+      out.set(made, c)
     })
   }
   return out
@@ -419,7 +432,7 @@ export function createCrmDav(o: CrmDavOptions) {
         }
         const how = await save(parent, name, f.kind === 'node' ? f.node : null, req, size)
         if (f.kind === 'side') sides.delete(sideKey(parent.id, name))
-        o.log?.info(`crm drive: ${how === 'version' ? 'a new version of' : 'a new file'} "${name}"`)
+        o.log?.info(isPersonalId(parent.id) ? `crm drive: ${how === 'version' ? 'a new version of' : 'a new file'} in the Users folder` : `crm drive: ${how === 'version' ? 'a new version of' : 'a new file'} "${name}"`)
         return send(res, how === 'version' || f.kind === 'spooled' ? 204 : 201)
       }
 
@@ -438,7 +451,14 @@ export function createCrmDav(o: CrmDavOptions) {
           return send(res, 204)
         }
         if (f.kind === 'none') return send(res, 404, 'Not found.')
-        o.log?.info(`crm drive: a delete of "${parts.at(-1) ?? ''}" was refused`)
+        // F-408: in a personal space (the Users folder) a delete DISABLES the item: it is hidden and kept, nothing is removed (an administrator restores it from "Disabled"). Anywhere else it is refused as ever.
+        const s = o.service()
+        if (f.kind === 'node' && f.node.rights.remove === true && s?.remove) {
+          await s.remove(f.node.id)
+          o.log?.info('crm drive: an item of the Users folder was disabled (hidden, kept)')
+          return send(res, 204)
+        }
+        o.log?.info(f.kind === 'node' && isPersonalId(f.node.id) ? 'crm drive: a delete in the Users folder was refused' : `crm drive: a delete of "${parts.at(-1) ?? ''}" was refused`)
         return send(res, o.deleteStatus ?? 403, CRM_FILES_REASONS.noDelete)
       }
 
@@ -492,7 +512,7 @@ export function createCrmDav(o: CrmDavOptions) {
             return send(res, 403, 'The CRM does not say how big that file is, so it cannot be copied here.')
           }
           await svc().upload(toParent.id, toName, n.type || driveType(toName).type, file.stream, size)
-          o.log?.info(`crm drive: "${n.name}" copied as a new file "${toName}"`)
+          o.log?.info(isPersonalId(toParent.id) || isPersonalId(n.id) ? 'crm drive: a file was copied in the Users folder' : `crm drive: "${n.name}" copied as a new file "${toName}"`)
           return send(res, 201)
         }
 
@@ -501,7 +521,7 @@ export function createCrmDav(o: CrmDavOptions) {
         if (fromParent.id !== toParent.id) await svc().move(n.id, toParent.id)
         if (toName !== (parts.at(-1) as string)) await svc().rename(n.id, toName)
         if (to.kind === 'side') sides.delete(sideKey(toParent.id, toName))
-        o.log?.info(`crm drive: "${n.name}" ${fromParent.id !== toParent.id ? 'moved' : 'renamed'}${toName !== n.name ? ` to "${toName}"` : ''}`)
+        o.log?.info(isPersonalId(n.id) ? `crm drive: an item of the Users folder was ${fromParent.id !== toParent.id ? 'moved' : 'renamed'}` : `crm drive: "${n.name}" ${fromParent.id !== toParent.id ? 'moved' : 'renamed'}${toName !== n.name ? ` to "${toName}"` : ''}`)
         return send(res, 201)
       }
 

@@ -3,10 +3,12 @@ import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import type { ApiMount } from '../api.ts'
 import type { IncomingHttpHeaders } from 'node:http'
+import type { Auth } from '../auth/index.ts'
 import { crmLoginOf, type CrmProxy } from '../agentic/crmproxy.ts'
 import type { CrmSession } from '../claude/crm.ts'
 import { createWinMount } from './mount-win.ts'
-import { crmFilesMount, type CrmFilesStaff } from './routes.ts'
+import { crmFilesMount, type CrmFilesStaff, type CrmUsersControl } from './routes.ts'
+import { usersFilesSetting, usersFolderFile } from './users-space.ts'
 import { createCrmFiles, downloadViaFile, marketingFolderFile, type CrmClient, type CrmFilesService, type MountDriver } from './service.ts'
 import { CRM_FILES_MAX_UPLOAD } from '../../shared/crm-files.ts'
 import { UPLOAD_SETTINGS_FILE } from './upload-settings.ts'
@@ -47,6 +49,8 @@ export interface CrmFilesModuleOptions {
   log?: { info(m: string): void; warn(m: string): void }
   /** Order oc186 (slice 2): a signed-in person's own CRM session from their request (agent/auth viewerCrm); left out, nobody but the owner gets the CRM files. */
   viewerSession?: (headers: IncomingHttpHeaders) => CrmSession | null
+  /** F-408 (V4): the sign-in, for the routes that only a signed-in person who is the first owner may use (the Users files setting). Left out: those routes refuse. */
+  auth?: Auth
 }
 
 /** Order oc186: how many people's CRM file services are kept at once (the least recently used goes first). */
@@ -118,13 +122,17 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
   const driver = o.mountDriver ?? win ?? undefined
   // oa2f8: the size limit is the uploads' setting (the CRM's own where it said it); the one-request upload and the drive's saves follow it too.
   let uploadsRef: CrmUploads | null = null
+  // F-408: the Users folder (users-space.ts): on unless the file crm-users-folder.off is in the agent's state folder; "Users files: Open | Locked" in crm-users-files.json (a bad or missing value is Open). Both are read on every use.
+  const usersFolder = usersFolderFile(o.dir)
+  const usersSetting = usersFilesSetting(o.dir)
+  const usersControl: CrmUsersControl = { on: usersFolder, files: () => usersSetting.get(), setFiles: v => usersSetting.set(v) }
   // o813f: a file in Google Drive is downloaded through Google's Drive API; the file crm-download-via-crm.on in this folder sends every download through the CRM's own (the old way).
   // ocbbf: "Keep on this PC" (pins-host.ts): its copies live in <state>/crm-pins; it is made after the service, which reaches it through this getter.
   let pinsRef: PinsHost | null = null
   // o4fb7: the files' bytes kept on this PC (<state>/crm-cache, 5 GB unless crm-cache.json says {"maxGb": n}): a file opened again comes from the disk, and the in-app drive's
   // ranges come from one download. The old way (every read to the CRM) is kept: the file crm-cache.off in this folder, read at the agent's start.
   const bytes = existsSync(path.join(o.dir, BYTES_CACHE_OFF_FILE)) ? null : createByteCache({ dir: path.join(o.dir, 'crm-cache'), maxBytes: () => bytesCacheMaxBytes(o.dir), log: o.log })
-  const service = createCrmFiles({ client, mountDriver: driver, spoolDir: path.join(o.dir, 'crm-spool'), openFolder: openFolderHere, log: o.log, maxUpload: () => uploadsRef?.maxSize() ?? CRM_FILES_MAX_UPLOAD, downloadVia: downloadViaFile(o.dir), pins: () => pinsRef, marketingFolder: marketingFolderFile(o.dir), bytes, sizesFile: path.join(o.dir, 'crm-sizes.json') })
+  const service = createCrmFiles({ client, mountDriver: driver, usersFolder, usersFiles: () => usersSetting.get(), spoolDir: path.join(o.dir, 'crm-spool'), openFolder: openFolderHere, log: o.log, maxUpload: () => uploadsRef?.maxSize() ?? CRM_FILES_MAX_UPLOAD, downloadVia: downloadViaFile(o.dir), pins: () => pinsRef, marketingFolder: marketingFolderFile(o.dir), bytes, sizesFile: path.join(o.dir, 'crm-sizes.json') })
   serviceRef = service
   const pins = createPinsHost({ dir: path.join(o.dir, 'crm-pins'), tree: () => service.pinTree(), fetchBytes: (id, start, length) => service.fileBytes(id, start, length), log: o.log })
   pinsRef = pins
@@ -149,7 +157,7 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
         request: (method, sub, init) => o.proxy.requestAs(login, method, sub, init),
         session: () => ({ signedIn: true, name: login.name, username: login.username }),
       }
-      const made = createCrmFiles({ client, log: o.log, maxUpload: () => uploadsRef?.maxSize() ?? CRM_FILES_MAX_UPLOAD, downloadVia: downloadViaFile(o.dir) })
+      const made = createCrmFiles({ client, usersFolder, usersFiles: () => usersSetting.get(), log: o.log, maxUpload: () => uploadsRef?.maxSize() ?? CRM_FILES_MAX_UPLOAD, downloadVia: downloadViaFile(o.dir) })
       staffs.delete(key)
       if (staffs.size >= STAFF_SERVICES) staffs.delete(staffs.keys().next().value!)
       staffs.set(key, { cookie: session.cookie, service: made })
@@ -160,7 +168,7 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
     service,
     uploads,
     sync,
-    mount: crmFilesMount(service, uploads, sync, staff),
+    mount: crmFilesMount(service, uploads, sync, staff, usersControl, o.auth),
     resume: async () => {
       // The uploads that were going on when the agent stopped carry on, side by side with the drive coming back (neither waits for, or stops, the other).
       // They start in a test run too (their folder is the test's own); only the drive keeps S9a's rule of never mounting by itself there.

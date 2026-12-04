@@ -30,7 +30,8 @@ import type { PinsHost } from './pins-host.ts'
 import type { ByteCache } from './byte-cache.ts'
 import { driveType } from '../drive/mime.ts'
 import { writeAtomic } from '../config.ts'
-import type { CrmPinMark } from '../../shared/crm-files.ts'
+import type { CrmPinMark, CrmUsersFiles } from '../../shared/crm-files.ts'
+import { createUsersSpace, USERS_REFUSALS } from './users-space.ts'
 
 // F-126: the CRM's files as a tree, for the page, for the Linux mount (in process) and for the Windows host's bridge. The CRM's own RECORDS decide what is a file and where it is
 // (files, file_groups, file_versions), not the Google Drive folders. The tree is the one the old agentic-claude-manager drive built:
@@ -119,6 +120,13 @@ export interface CrmFilesOptions {
    * MARKETING_FOLDER_OFF_FILE in the agent's state folder).
    */
   marketingFolder?: () => boolean
+  /**
+   * F-408: whether the drive has its "Users" folder (a personal space for every CRM person; users-space.ts). Left out = no (so every caller that does not ask for it works exactly as before); the agent passes
+   * `usersFolderFile` (on unless the file crm-users-folder.off is in its state folder). Even when on, the folder is shown only where the CRM has the personal spaces (feature detection).
+   */
+  usersFolder?: () => boolean
+  /** F-408: how a NEW personal file is kept in Google Drive: 'open' (left out = this: the CRM's own sharing policy, as for every other file) or 'locked' (link sharing off; read through the Drive API). */
+  usersFiles?: () => CrmUsersFiles
   /**
    * o4fb7: the files' bytes kept on this PC's disk (byte-cache.ts): a file opened again comes from there, and a file the in-app drive reads in many ranges is downloaded once,
    * not once per range. Left out (tests, older callers): every read goes to the CRM or Google, as before.
@@ -337,6 +345,13 @@ export interface CrmFilesService {
   folder(parent: string, name: string): Promise<CrmNode>
   rename(id: string, name: string): Promise<CrmNode>
   move(id: string, to: string): Promise<CrmNode>
+  /**
+   * F-408: a "delete" of a node that allows it (rights.remove: only in a personal space): the item is DISABLED (hidden and kept; nothing is removed). Any other node: refused as ever (403 'nodelete').
+   * Optional so that a service made without it (a test's) is still a CrmFilesService.
+   */
+  remove?(id: string): Promise<void>
+  /** F-408: whether the CRM has the personal spaces (true), does not yet (false), or is not known yet (null). */
+  users?: { supported(): boolean | null }
   mount: MountDriver
   /** od0b1: for the uploads in parts (uploads.ts); not a route. */
   uploadBackend: CrmUploadBackend
@@ -644,6 +659,38 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     }
     return upload.ok === true
   }
+
+  // ---- F-408: the Users folder (users-space.ts) ---------------------------------------------------------------------------
+  async function askCrm(method: string, sub: string): Promise<{ status: number; json: unknown }> {
+    let r: Response
+    try {
+      r = await client.request(method, sub)
+    } catch (e) {
+      if ((e as Error)?.name === 'CrmNotSignedIn') throw new CrmFilesError(409, 'crm-signin', CRM_FILES_REASONS.signedOut)
+      throw new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown)
+    }
+    const json: unknown = await r.json().catch(() => null)
+    return { status: r.status, json }
+  }
+  const users = createUsersSpace({
+    now,
+    ttlMs: ttl,
+    call,
+    ask: askCrm,
+    who: () => whoIsIn(),
+    session: () => client.session(),
+    mayUpload,
+    enabled: () => o.usersFolder?.() ?? false,
+    coolingDown: () => crmCooldown.active(),
+    changed: () => {
+      gen++
+    },
+    error: (status, code, message) => new CrmFilesError(status, code, message),
+    badName,
+    sameName,
+  })
+  /** F-408: a NEW personal file is shared the way the CRM's own pages share every file (open, the default), or not at all (locked). */
+  const usersShare = () => (o.usersFiles?.() ?? 'open') !== 'locked'
 
   // ---- the tree --------------------------------------------------------------------------------------------------------
 
@@ -976,6 +1023,8 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
 
   async function childrenOf(id: string): Promise<{ node: CrmNode; children: CrmNode[]; path: { id: string; name: string }[] }> {
     if (id.startsWith('gone:') || id.startsWith('kept:')) return goneChildren(id)
+    // F-408: the Users folder and everything in it (users-space.ts); asked of the CRM only where the CRM has the personal spaces.
+    if (users.owns(id)) return users.children(id)
     const s = await load()
     const mayUp = s.projects.size > 0 && [...s.projects.values()].some(p => p.writable) ? await mayUpload() : false
     const crumbs: { id: string; name: string }[] = [{ id: 'root', name: ROOT.name }]
@@ -998,6 +1047,9 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       }))
       // oe692: always there while it is on, even with nothing in it yet.
       if (marketingOn()) kids.push({ id: MARKETING_ID, kind: 'category', name: MARKETING_FOLDER, parentId: 'root', isFolder: true, childCount: homed(MARKETING_ID).length + marketingFiles().length, rights: NO })
+      // F-408: "Users", beside the others, only while it is on and the CRM has the personal spaces.
+      const usersEntry = await users.rootEntry()
+      if (usersEntry) kids.push(usersEntry)
       const gone = removedIndex?.list() ?? []
       if (gone.length > 0) kids.push(goneRootNode(gone.length))
       return { node: { ...ROOT, childCount: kids.length }, children: kids.sort(byName), path: crumbs }
@@ -1078,6 +1130,11 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
   }
 
   async function findFile(id: string): Promise<{ f: RawFile; node: CrmNode; project: RawProject | null }> {
+    // F-408: a personal file is found in its person's space (the same fields, so every reading path serves it).
+    if (id.startsWith('ufile:')) {
+      const { f, node } = await users.file(id)
+      return { f, node, project: null }
+    }
     if (!id.startsWith('file:')) throw new CrmFilesError(404, 'notfound', 'That is not a file.')
     const fid = id.slice(5)
     const s = await load()
@@ -1097,7 +1154,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       if (!g) throw new CrmFilesError(404, 'notfound', 'That file is not there any more.')
       return g.node
     }
-    if (id.startsWith('file:')) return (await findFile(id)).node
+    if (id.startsWith('file:') || id.startsWith('ufile:')) return (await findFile(id)).node
     return (await childrenOf(id)).node
   }
 
@@ -1219,11 +1276,11 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
   }
 
   /** The bytes are all in Drive (`done` is Drive's answer to the last of them): its link, and the CRM's own sharing policy applied, as its pages do. */
-  async function driveDone(done: Record<string, unknown>): Promise<{ driveId: string; url: string }> {
+  async function driveDone(done: Record<string, unknown>, share = true): Promise<{ driveId: string; url: string }> {
     const driveId = text(done.id)
     if (!driveId) throw new CrmFilesError(502, 'failed', 'Google Drive returned no file id.')
     const url = text(done.webViewLink) || text(done.webContentLink) || `https://drive.google.com/uc?id=${driveId}`
-    await sharePolicy(driveId)
+    if (share) await sharePolicy(driveId)
     return { driveId, url }
   }
 
@@ -1251,6 +1308,8 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
    * over DRIVE_API_OVER (o813f); under 'crm' none.
    */
   const apiDriveId = (f: RawFile): string | null => {
+    // F-408: a personal file is read through the Drive API first, whatever the download setting says (a Locked file has no public link for the CRM's own download to fetch); the CRM's download is still the fallback.
+    if (f.source.startsWith('user:')) return driveIdOf(f.fileUrl)
     const via = o.downloadVia?.() ?? 'drive'
     if (via === 'crm' || (via === 'drive-big' && !(f.fileSize !== null && f.fileSize > DRIVE_API_OVER))) return null
     return driveIdOf(f.fileUrl)
@@ -1517,7 +1576,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
   }
 
   /** Sends `stream` (exactly `size` bytes) to Drive in ONE request; returns the key and the link the CRM record will keep. (The first way, kept: the page's single-request upload and the drive's saves.) */
-  async function pushToDrive(name: string, type: string, stream: Readable, size: number): Promise<{ key: string; url: string }> {
+  async function pushToDrive(name: string, type: string, stream: Readable, size: number, share = true): Promise<{ key: string; url: string }> {
     let opened: { key: string; mime: string; session: string }
     try {
       opened = await openDriveSession(name, type, size)
@@ -1532,7 +1591,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       duplex: 'half',
     } as RequestInit)
     const done = await gjson(put, 'the upload')
-    const { url } = await driveDone(done)
+    const { url } = await driveDone(done, share)
     return { key: opened.key, url }
   }
 
@@ -1578,6 +1637,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
   // ---- the CRM record of a file whose bytes are in Drive (the one-request upload and the uploads in parts) ---------------
 
   async function recordNew(parent: string, name: string, type: string, size: number, sent: { key: string; url: string }): Promise<CrmNode> {
+    if (users.owns(parent)) return users.recordNew(parent, name, type, size, sent)
     const { pid, gid } = asFolderParts(parent)
     const body: Record<string, unknown> = { file_name: name, file_key: sent.key, file_url: sent.url, file_type: type || 'application/octet-stream', folder: 'projects', source: `project:${pid}`, group_id: gid }
     // The CRM refuses a size of 0; an empty file goes up without one (as the old drive did).
@@ -1591,6 +1651,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
   }
 
   async function recordVersion(id: string, type: string, size: number, sent: { key: string; url: string }): Promise<CrmNode> {
+    if (users.owns(id)) return users.recordVersion(id, type, size, sent)
     const { f, project } = await findFile(id)
     const body: Record<string, unknown> = { file_name: f.fileName, file_key: sent.key, file_url: sent.url, file_type: type || f.fileType || 'application/octet-stream' }
     if (size > 0) body.file_size = size
@@ -1627,7 +1688,8 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
         needName(p.name)
         const blocked = blockedKind(p.name, p.type)
         if (blocked) throw new CrmFilesError(400, 'blocked', blocked)
-        asFolderParts(p.target)
+        if (users.owns(p.target)) users.target(p.target)
+        else asFolderParts(p.target)
         await needRight(await nodeOf(p.target), 'upload', 'add files')
         await needFree(p.target, p.name)
         return { name: p.name.trim(), type: p.type }
@@ -1644,7 +1706,8 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     open: (name, type, size) => openDriveSession(name, type, size),
 
     async finish(p) {
-      if (p.share !== false) await sharePolicy(p.driveId)
+      // F-408: a Locked personal file is not shared (the setting is asked now, at the moment the upload is recorded)
+      if (p.share !== false && !(users.owns(p.target) && !usersShare())) await sharePolicy(p.driveId)
       const sent = { key: p.key, url: p.url }
       if (p.kind === 'version') {
         if (p.lookFirst) {
@@ -1680,7 +1743,10 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     }
     return {
       status: () => withSpool(baseMount.status()),
-      start: () => withSpool(baseMount.start()),
+      start: () => {
+        users.recheck()
+        return withSpool(baseMount.start())
+      },
       stop: () => withSpool(baseMount.stop()),
       setAuto: baseMount.setAuto ? on => withSpool(baseMount.setAuto!(on)) : undefined,
       setDriver: baseMount.setDriver ? via => withSpool(baseMount.setDriver!(via)) : undefined,
@@ -1777,7 +1843,8 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
             const entry = await spool!.add({ kind: 'version', parent: node.parentId ?? a.parent, target: a.target, name: a.name, type: a.type, project: project?.name ?? null, body: a.body, from: a.from, size: a.size, ignored: why ?? undefined })
             return { how: 'version' as const, entry }
           }
-          asFolderParts(a.parent)
+          if (users.owns(a.parent)) users.target(a.parent)
+          else asFolderParts(a.parent)
           const pn = await nodeOf(a.parent)
           await needRight(pn, 'upload', 'add files')
           const why = await rules.reason(a.parent, a.name, false)
@@ -2012,11 +2079,14 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       try {
         checkSize(size)
         needName(name)
-        asFolderParts(parent)
+        // F-408: into a person's space (the bytes go to Drive the CRM's usual way; open or locked as the setting says)
+        const personal = users.owns(parent)
+        if (personal) users.target(parent)
+        else asFolderParts(parent)
         const pn = await nodeOf(parent)
         await needRight(pn, 'upload', 'add files')
         await needFree(parent, name)
-        const sent = await pushToDrive(name, type, stream, size)
+        const sent = await pushToDrive(name, type, stream, size, personal ? usersShare() : true)
         return await recordNew(parent, name, type, size, sent)
       } catch (e) {
         discard(stream, size)
@@ -2030,7 +2100,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
         if (name) needName(name)
         const { f, node } = await findFile(id)
         await needRight(node, 'version', 'save a new version of this file')
-        const sent = await pushToDrive(name || f.fileName, type || f.fileType || '', stream, size)
+        const sent = await pushToDrive(name || f.fileName, type || f.fileType || '', stream, size, id.startsWith('ufile:') ? usersShare() : true)
         return await recordVersion(id, type, size, sent)
       } catch (e) {
         discard(stream, size)
@@ -2039,6 +2109,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     },
 
     async folder(parent, name) {
+      if (users.owns(parent)) return users.folder(parent, name)
       needName(name)
       const { pid, gid } = asFolderParts(parent)
       const pn = await nodeOf(parent)
@@ -2057,6 +2128,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     },
 
     async rename(id, name) {
+      if (users.owns(id)) return users.rename(id, name)
       needName(name)
       const n = await nodeOf(id)
       await needRight(n, 'rename', 'rename this')
@@ -2073,6 +2145,8 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     },
 
     async move(id, to) {
+      if (users.owns(id)) return users.move(id, to)
+      if (users.owns(to)) throw new CrmFilesError(403, 'forbidden', USERS_REFUSALS.fromProject)
       const { f, node, project } = await findFile(id)
       await needRight(node, 'move', 'move this')
       if (!project) throw new CrmFilesError(403, 'forbidden', 'Only files in a project can be moved.')
@@ -2084,6 +2158,16 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       invalidate(project.id)
       return refreshed(id)
     },
+
+    users: { supported: () => users.supported() },
+  }
+  // F-408: a delete is a DISABLE, in a personal space only; anywhere else it is refused as ever. The method is there only when the Users folder is asked for (the option `usersFolder`), so a
+  // service made without it has no delete-like method at all, as before ("has no delete at all").
+  if (o.usersFolder) {
+    service.remove = async id => {
+      if (users.owns(id)) return users.remove(id)
+      throw new CrmFilesError(403, 'nodelete', CRM_FILES_REASONS.noDelete)
+    }
   }
   return service
 }

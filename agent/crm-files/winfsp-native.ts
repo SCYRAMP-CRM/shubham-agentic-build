@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module'
 import type * as Koffi from 'koffi'
+import { logError, logPath, logPathError } from './personal-log.ts'
 import { byName, createFsAnswers, dirInfoOf, DIR_INFO_HEADER, FILE_INFO_BYTES, fileInfoInto, filetime, NT, SECURITY_DESCRIPTOR_EVERYONE, VOLUME, WRITE_PART, type FsEntry, type FsOps } from './winfsp-ops.ts'
 
 // o6e65 S9a: the thin koffi half of the in-process WinFsp drive. It runs ONLY inside the drive's worker thread (winfsp-worker.ts): koffi loads the installed, signed winfsp-x64.dll; WinFsp's own
@@ -80,7 +81,7 @@ export async function mountNative(o: NativeMountOptions): Promise<NativeMount> {
         // A refusal the agent gave as a WinFsp status is answered as it is.
         const status = (e as { nt?: unknown })?.nt
         if (typeof status === 'number') return status
-        log(`winfsp ${name}: ${(e as Error).message}`)
+        log(`winfsp ${name}: ${logError(e)}`)
         return failure
       }
     }
@@ -113,7 +114,7 @@ export async function mountNative(o: NativeMountOptions): Promise<NativeMount> {
     try {
       writes?.release(c.sid, del)
     } catch (e) {
-      log(`winfsp save of ${c.path}: ${(e as Error).message}`)
+      log(`winfsp save of ${logPath(c.path)}: ${logPathError(c.path, e)}`)
     }
   }
   const keep: unknown[] = []
@@ -191,7 +192,7 @@ export async function mountNative(o: NativeMountOptions): Promise<NativeMount> {
         try {
           writes.remove(c.path)
         } catch (e) {
-          log(`winfsp delete of ${c.path}: ${(e as Error).message}`)
+          log(`winfsp delete of ${logPath(c.path)}: ${logPathError(c.path, e)}`)
         }
       }
     }, P.Cleanup),

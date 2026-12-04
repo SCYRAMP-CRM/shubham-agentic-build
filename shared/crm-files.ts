@@ -66,6 +66,8 @@ export type CrmNodeKind =
   | 'project' //   one linked project under the "projects" tag (or "Uncategorised"): id 'proj:<projectId>'; 'proj:none' is "Uncategorised"
   | 'group' //     a file group of a project (nested through parent): id 'grp:<projectId>:<groupId>'
   | 'file' //      a CRM file: id 'file:<fileId>'
+  // F-408 (the Users folder) adds no kind: its top is a 'category' (id 'usr:root'), a person's folder a 'project' ('usr:<userId>'), a personal folder a 'group' ('ugrp:<userId>:<groupId>'), the read-only "Disabled" view
+  // a 'group' ('udis:<userId>', and 'udgrp:<userId>:<groupId>' for a disabled folder), a personal file a 'file' ('ufile:<userId>:<fileId>').
 
 /** What this person may do with a node. The page shows a button only when it is true; the agent refuses the rest (403 'forbidden'). */
 export interface CrmRights {
@@ -81,6 +83,8 @@ export interface CrmRights {
   move: boolean
   /** Save over this file as a new version. */
   version: boolean
+  /** F-408: "delete" this node. Only in a personal (Users) space, where a delete never removes anything: it DISABLES the item (hidden, kept, restored by an administrator). Left out everywhere else: a delete is refused as ever. */
+  remove?: boolean
 }
 
 export interface CrmNode {
@@ -546,3 +550,30 @@ export const CRM_FILES_STATUS_FIXTURE: CrmFilesStatus = {
   reason: null,
   mount: CRM_MOUNT_FIXTURE.ready,
 }
+
+// ---- F-408: the Users folder (a personal space for every CRM person) --------------------------------------------------------
+
+/** The drive's top folder of the personal spaces. */
+export const CRM_USERS_FOLDER = 'Users'
+
+/** F-408 (his answer, 4 Dec 2026: "Keep everything open, don't keep anything locked and keep a setting for it"): how a NEW personal file is kept in Google Drive. */
+export const CRM_USERS_FILES = ['open', 'locked'] as const
+export type CrmUsersFiles = (typeof CRM_USERS_FILES)[number]
+
+/** GET/POST users/settings (the owner's): the setting, and whether the Users folder is on and the CRM has it. */
+export interface CrmUsersSettings {
+  /** open (the default): a personal file is uploaded the way every other CRM file is; locked: link sharing is off for NEW personal files, they open only through this app. */
+  files: CrmUsersFiles
+  /** The Users folder is switched on in this agent (the file crm-users-folder.off in its state folder turns it off). */
+  on: boolean
+  /** The CRM has the personal spaces (null: not asked yet, or not signed in). */
+  crm: boolean | null
+}
+
+/** The plain words the page shows for the setting (and the agent's refusals use). */
+export const CRM_USERS_WORDS = {
+  open: "Open: a personal file is uploaded the way every other CRM file is: anyone who has the link to it can open it without signing in, and the CRM's own sharing setting applies to its Google Drive copy.",
+  locked: "Locked: a NEW personal file is uploaded with link sharing off, and is read back through this app with the CRM's own sign-in, so it opens only for people who may upload files (a person without that cannot open even their own Locked files). The company's Google account, and anyone with Drive access to that folder, can still open it in Google Drive. The CRM's own file preview will not open it.",
+  note: "This setting belongs to THIS PC: a file uploaded from another PC follows that PC's setting, so Locked here does not lock files uploaded from a laptop. Switching to Locked does not change files already uploaded (this app cannot un-share a file: that is done in Google Drive). Locked files open only through this app, and an administrator can still see them here. Hidden is not locked: every administrator can open anyone's personal files.",
+  restore: "Only an administrator restores an item from Disabled: move it out of Disabled into the person's folder.",
+} as const

@@ -1,0 +1,1 @@
+import{i as e}from"./navigation-B0fUz6Gg.js";function t(){e(`/goals`)}export{t as default};

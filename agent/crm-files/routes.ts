@@ -2,8 +2,10 @@
 import { pipeline } from 'node:stream/promises'
 import type { ApiMount } from '../api.ts'
 import { SBSKRRT_ID } from '../../shared/auth.ts'
+import { requireCrmHuman } from '../agentic/human-session.ts'
+import type { Auth } from '../auth/index.ts'
 import type { Caller } from '../auth/types.ts'
-import { CRM_DRIVER_CHOICES, CRM_FILES_BASE, CRM_FILES_REASONS, CRM_REVEALS, type CrmFilesErrorCode, type CrmRemovedProject, type CrmSpool, type CrmUploadSettingsChange, type CrmUploadStart } from '../../shared/crm-files.ts'
+import { CRM_DRIVER_CHOICES, CRM_FILES_BASE, CRM_FILES_REASONS, CRM_REVEALS, CRM_USERS_FILES, type CrmUsersFiles, type CrmUsersSettings, type CrmFilesErrorCode, type CrmRemovedProject, type CrmSpool, type CrmUploadSettingsChange, type CrmUploadStart } from '../../shared/crm-files.ts'
 import { CrmFilesError, type CrmFilesService } from './service.ts'
 import type { CrmUploads } from './uploads.ts'
 import type { LocalSync } from './local-sync.ts'
@@ -104,6 +106,8 @@ const METHODS: Record<string, string[]> = {
   'sync/now': ['POST'],
   'sync/settings': ['POST'],
   'sync/open': ['POST'],
+  // F-408: the Users folder's setting "Users files: Open | Locked" (the owner's, like the other settings of this PC's drive).
+  'users/settings': ['GET', 'POST'],
 }
 
 /** od0b1: the uploads in parts (there only when the agent holds them: uploads.ts). */
@@ -183,7 +187,18 @@ export interface CrmFilesStaff {
  */
 const STAFF_NAMES = new Set(['status', 'children', 'search', 'node', 'file', 'versions', 'upload', 'version', 'folder', 'rename', 'move'])
 
-export function crmFilesMount(pcSvc: CrmFilesService, uploads?: CrmUploads, sync?: LocalSync, staff?: CrmFilesStaff): ApiMount {
+/** F-408: the Users folder's switch and its "Open | Locked" setting, as this PC's agent keeps them (users-space.ts). */
+export interface CrmUsersControl {
+  /** The folder is switched on (not turned off by the file crm-users-folder.off). */
+  on(): boolean
+  files(): CrmUsersFiles
+  setFiles(v: CrmUsersFiles): void
+}
+
+/** What a person who is not the first owner is told when they change the Users setting (403, code admin-only). */
+export const USERS_SETTING_OWNER_ONLY = 'Only the first owner of this app may change "Users files: Open | Locked". It is this PC\'s setting.'
+
+export function crmFilesMount(pcSvc: CrmFilesService, uploads?: CrmUploads, sync?: LocalSync, staff?: CrmFilesStaff, usersControl?: CrmUsersControl, auth?: Auth): ApiMount {
   return {
     prefix: CRM_FILES_PREFIX,
     // Order oc186: open to any signed-in person (api.ts still refuses a logged-out page); the owner-only names are refused in the handler below.
@@ -231,6 +246,22 @@ export function crmFilesMount(pcSvc: CrmFilesService, uploads?: CrmUploads, sync
               if (!sync) throw new CrmFilesError(404, 'notfound', 'This agent keeps no synced folder.')
               await sync.open()
               return send(res, 200, { ok: true })
+            case 'users/settings': {
+              // F-408: owner only (it is not one of STAFF_NAMES, so another signed-in person is refused above): the setting is this PC's.
+              if (!usersControl) throw new CrmFilesError(404, 'notfound', 'This agent keeps no Users folder.')
+              if (method === 'POST') {
+                // V4 (Agent 14's read): changing it takes a signed-in PERSON who is an app administrator AND the first owner (the pool's pattern, requireCrmHuman + isFirstOwner): a chat that reads the app's
+                // token acts as the person-less machine caller and is refused here, as is a chat key, a second owner, a member and a request with no sign-in. Reading it (GET) is as before.
+                const human = requireCrmHuman(auth, req, true)
+                if (!auth?.isFirstOwner(human)) return send(res, 403, { error: USERS_SETTING_OWNER_ONLY, code: 'admin-only' })
+                const b = await readJson(req)
+                const v = CRM_USERS_FILES.find(x => x === b.files)
+                if (!v) throw new CrmFilesError(400, 'failed', "files must be 'open' or 'locked'.")
+                usersControl.setFiles(v)
+              }
+              const view: CrmUsersSettings = { files: usersControl.files(), on: usersControl.on(), crm: svc.users?.supported() ?? null }
+              return send(res, 200, view)
+            }
             case 'children': {
               const r = await svc.children(url.searchParams.get('id') || 'root')
               // P1: a big folder is read in parts: the first `limit` children and how many there are in all (no limit: everything, as before).

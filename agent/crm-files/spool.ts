@@ -5,6 +5,7 @@ import path from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { CRM_FILES_REASONS, type CrmNode, type CrmSpoolEntry, type CrmSpoolState } from '../../shared/crm-files.ts'
+import { logName, logWhy } from './personal-log.ts'
 import { CrmFilesError } from './service.ts'
 
 // o6e65 (S5, rule 4): a save through the drive is written to a SPOOL on this PC and acknowledged at once, like the old drive host did; a worker sends it to the CRM in the background.
@@ -276,7 +277,7 @@ export function createSpool(o: SpoolOptions): Spool {
       // The CRM has it: our own copy is surplus now. Only this job's own folder is removed.
       jobs.delete(j.id)
       rmSync(folderOf(j.id), { recursive: true, force: true })
-      o.log?.info(`crm spool: "${j.name}" is in the CRM`)
+      o.log?.info(`crm spool: ${logName(j.kind === 'version' && j.target ? j.target : j.parent, j.name)} is in the CRM`)
       o.onChange?.()
     } catch (e) {
       const failures = j.attempts + 1
@@ -284,7 +285,7 @@ export function createSpool(o: SpoolOptions): Spool {
         j.state = 'refused'
         j.reason = e instanceof Error ? e.message : 'The CRM refused it.'
         j.nextAt = Number.MAX_SAFE_INTEGER
-        o.log?.warn(`crm spool: "${j.name}" is refused and kept: ${j.reason}`)
+        o.log?.warn(`crm spool: ${logName(j.kind === 'version' && j.target ? j.target : j.parent, j.name)} is refused and kept: ${logWhy(j.kind === 'version' && j.target ? j.target : j.parent, j.reason ?? '')}`)
       } else {
         j.state = 'unreachable'
         j.reason = e instanceof CrmFilesError && e.code === 'crm-signin' ? CRM_FILES_REASONS.signedOut : e instanceof CrmFilesError && e.code === 'crm-down' ? CRM_FILES_REASONS.crmDown : 'It could not be sent just now; it will be tried again.'

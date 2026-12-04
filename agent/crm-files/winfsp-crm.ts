@@ -458,6 +458,8 @@ export function createCrmFsHandler(service: () => CrmFilesService | null, opt: C
         if (s) return s.fresh && !s.node
         // A delete on a handle with no save session: only a program's own little side file (kept on this PC only) may go.
         const l = await lookup(p)
+        // F-408: and an item of a personal space (the Users folder), where a delete DISABLES it (hidden and kept; nothing is removed).
+        if (l?.kind === 'node' && l.node.rights.remove === true && !!svc().remove) return true
         return l?.kind === 'session' && isSideName(l.name) && l.session.handles === 0
       }),
 
@@ -465,6 +467,8 @@ export function createCrmFsHandler(service: () => CrmFilesService | null, opt: C
       guarded(async () => {
         const l = await lookup(p)
         if (l?.kind === 'session' && isSideName(l.name) && l.session.handles === 0) await dropSession(l.session)
+        // F-408: a personal item is disabled, never removed (service.remove).
+        else if (l?.kind === 'node' && l.node.rights.remove === true) await svc().remove?.(l.node.id)
       }),
 
     rename: (from, to, replace) =>

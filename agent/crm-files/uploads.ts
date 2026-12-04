@@ -24,6 +24,7 @@ import {
   type CrmUploadStart,
   type CrmUploadState,
 } from '../../shared/crm-files.ts'
+import { isPersonalId, logName, logWhy } from './personal-log.ts'
 import { CrmFilesError, type CrmUploadBackend } from './service.ts'
 import { checkDir, checkLimitMb, checkLowFreeMb, checkUsable, crmLimitFrom, defaultUploadSettings, limitOf, readUploadSettings, writeUploadSettings, type StoredUploadSettings } from './upload-settings.ts'
 
@@ -474,13 +475,13 @@ export function createCrmUploads(o: CrmUploadsOptions): CrmUploads {
       j.code = why.code
       j.retryAt = now() + (why.code === 'session' && j.tries <= 2 ? 0 : delay(j.tries))
       j.state = activeState(j)
-      log?.warn(`upload ${short(j)} ("${j.name}"): ${why.message} (try ${j.tries}; next in ${Math.round((j.retryAt - now()) / 1000)} s)`)
+      log?.warn(`upload ${short(j)} (${logName(j.target, j.name)}): ${logWhy(j.target, why.message)} (try ${j.tries}; next in ${Math.round((j.retryAt - now()) / 1000)} s)`)
     } else {
       j.state = 'failed'
       j.note = why.message
       j.code = why.code
       delete j.retryAt
-      log?.warn(`upload ${short(j)} ("${j.name}") stopped: ${why.message}`)
+      log?.warn(`upload ${short(j)} (${logName(j.target, j.name)}) stopped: ${logWhy(j.target, why.message)}`)
     }
     await save(j).catch(() => undefined)
   }
@@ -527,7 +528,7 @@ export function createCrmUploads(o: CrmUploadsOptions): CrmUploads {
     j.unsure = false
     sideOk(j)
     await save(j)
-    log?.info(`upload ${short(j)} ("${j.name}", ${sizeText(j.size)}): Google Drive session open`)
+    log?.info(`upload ${short(j)} (${logName(j.target, j.name)}, ${sizeText(j.size)}): Google Drive session open`)
   }
 
   // Asks Google how far it got (an empty PUT with Content-Range "bytes */size").
@@ -619,7 +620,7 @@ export function createCrmUploads(o: CrmUploadsOptions): CrmUploads {
       j.state = 'saving'
       sideOk(j)
       await save(j)
-      log?.info(`upload ${short(j)} ("${j.name}", ${sizeText(j.size)}): all in Google Drive (${j.checked === 'md5' ? 'md5 matches' : 'size matches'})`)
+      log?.info(`upload ${short(j)} (${logName(j.target, j.name)}, ${sizeText(j.size)}): all in Google Drive (${j.checked === 'md5' ? 'md5 matches' : 'size matches'})`)
       return
     }
     // Google's reason word (only that is kept), read before the answer is dropped.
@@ -658,7 +659,7 @@ export function createCrmUploads(o: CrmUploadsOptions): CrmUploads {
       j.checked = j.md5 ? 'md5' : 'size'
     } else j.checked = 'size'
     function fail(x: Job) {
-      log?.warn(`upload ${short(x)} ("${x.name}"): Google Drive's copy ${d?.id} does not match (size ${d?.size ?? '?'} of ${x.size}); it is left there, and no CRM record points at it`)
+      log?.warn(`upload ${short(x)} (${logName(x.target, x.name)}): Google Drive's copy ${d?.id} does not match (size ${d?.size ?? '?'} of ${x.size}); it is left there, and no CRM record points at it`)
       delete x.drive
     }
   }
@@ -695,7 +696,7 @@ export function createCrmUploads(o: CrmUploadsOptions): CrmUploads {
     await save(j)
     await dropCopy(j)
     live(j).hash = null
-    log?.info(`upload ${short(j)} done: "${j.name}" (${sizeText(j.size)}) is in the CRM${r.savedAs ? ` as "${r.savedAs}"` : ''}; ${j.checked === 'md5' ? 'md5 checked' : 'size checked'}`)
+    log?.info(`upload ${short(j)} done: ${logName(j.target, j.name)} (${sizeText(j.size)}) is in the CRM${r.savedAs && !isPersonalId(j.target) ? ` as "${r.savedAs}"` : ''}; ${j.checked === 'md5' ? 'md5 checked' : 'size checked'}`)
   }
 
   // ---- the parts from the page --------------------------------------------------------------------------------------------
@@ -760,7 +761,7 @@ export function createCrmUploads(o: CrmUploadsOptions): CrmUploads {
       if (l.hash && l.hashAt === j.size) j.md5 = l.hash.digest('hex')
       l.hash = null
       if (j.state === 'receiving') j.state = activeState(j)
-      log?.info(`upload ${short(j)} ("${j.name}", ${sizeText(j.size)}): every byte is on this PC`)
+      log?.info(`upload ${short(j)} (${logName(j.target, j.name)}, ${sizeText(j.size)}): every byte is on this PC`)
     }
     try {
       await save(j)
@@ -875,7 +876,7 @@ export function createCrmUploads(o: CrmUploadsOptions): CrmUploads {
       await rm(part, { force: true }).catch(() => undefined)
       throw e
     }
-    log?.info(`upload ${short(j)} started: ${kind === 'new' ? 'a new file' : 'a new version'} "${j.name}" (${sizeText(j.size)})`)
+    log?.info(`upload ${short(j)} started: ${kind === 'new' ? 'a new file' : 'a new version'} ${logName(j.target, j.name)} (${sizeText(j.size)})`)
     pump()
     return view(j)
   }
@@ -963,7 +964,7 @@ export function createCrmUploads(o: CrmUploadsOptions): CrmUploads {
     ok(j)
     await save(j)
     await dropCopy(j)
-    log?.info(`upload ${short(j)} cancelled ("${j.name}"); its copy on this PC is dropped${j.drive ? `; Google Drive's copy ${j.drive.id} is left there, with no CRM record` : ''}`)
+    log?.info(`upload ${short(j)} cancelled (${logName(j.target, j.name)}); its copy on this PC is dropped${j.drive ? `; Google Drive's copy ${j.drive.id} is left there, with no CRM record` : ''}`)
     return view(j)
   }
 
