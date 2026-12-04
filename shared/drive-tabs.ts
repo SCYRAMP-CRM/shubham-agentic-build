@@ -1,8 +1,7 @@
 import { tabAfterKey, tabFromParam } from './accounts-tabs.ts'
 import { isFirstOwner } from './auth.ts'
 
-// F-415 (slice 1): the tabs of the /drive page: Files (what the page was: unchanged, the default), Sync (what is syncing on this PC) and Drive ignore (the rules for what stays on this PC; slice 1 has a
-// short note here, the settings come next). The open tab is in the address (?tab=sync) so a reload, a link and Back keep it. The pure rules are here; the strip is src/crm-files/DriveTabs.tsx.
+// F-415 (slice 1): the tabs of the /drive page: Files (what the page was: unchanged, the default), Sync (what is syncing on this PC) and Drive ignore (the rules for what stays on this PC: slice 2 job 3 made it real). The open tab is in the address (?tab=sync) so a reload, a link and Back keep it. The pure rules are here; the strip is src/crm-files/DriveTabs.tsx.
 
 export const DRIVE_TABS = [
   { id: 'files', label: 'Files', blurb: 'The CRM files, as the CRM shows them, and the settings of this PC\'s drive.' },
@@ -34,7 +33,7 @@ export function driveRole(person: { id?: string; canSeeAll?: boolean } | null | 
 export const canSeeSyncTabs = (person: { id?: string; canSeeAll?: boolean } | null | undefined): boolean => driveRole(person) !== null
 
 /** What a tab draws, by name: the table the tests pin (role x tab x section). */
-export type DriveSection = 'files-browse' | 'sync-now' | 'sync-history' | 'sync-waiting' | 'sync-problems' | 'sync-own-line' | 'sync-settings' | 'sync-settings-line' | 'ignore-note'
+export type DriveSection = 'files-browse' | 'sync-now' | 'sync-history' | 'sync-waiting' | 'sync-problems' | 'sync-own-line' | 'sync-settings' | 'sync-settings-line' | 'ignore-rules' | 'ignore-kept' | 'ignore-kept-line' | 'ignore-how'
 
 /**
  * Who sees which section of which tab. Everyone sees the files they may see (the CRM decides) and the Sync tab for their own device; the PC's own settings (the drive, the synced folder, the uploads, the copies kept
@@ -50,7 +49,9 @@ export function driveSections(role: DriveRole | null, tab: DriveTabId): readonly
     case 'sync':
       return owner ? ['sync-now', 'sync-history', 'sync-waiting', 'sync-problems', 'sync-settings'] : ['sync-own-line', 'sync-now', 'sync-history', 'sync-settings-line']
     case 'ignore':
-      return ['ignore-note']
+      // Everyone sees the rules in force for them. The list of files kept on THIS PC because of a rule is the first owner's (the agent answers only him for the waiting list it comes from): everyone else has one line
+      // that says what a kept-here file is. How the ignore works (the built-in list's switch, the rules editor with its Save) is the first owner's alone.
+      return owner ? ['ignore-rules', 'ignore-kept', 'ignore-how'] : ['ignore-rules', 'ignore-kept-line']
   }
 }
 
