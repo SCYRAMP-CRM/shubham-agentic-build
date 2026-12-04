@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import {
   CRM_SYNC_DAYS,
@@ -129,7 +129,8 @@ export function createSyncLog(o: SyncLogOptions): SyncLog {
     dirty = false
     try {
       prune()
-      mkdirSync(path.dirname(o.file), { recursive: true })
+      // N3 (Agent 14, 5 Dec): a folder made here (the per-person logs' own) is owner-only too, where the file system has modes: its file names are the people's ids. (An existing folder is left as it is.)
+      mkdirSync(path.dirname(o.file), { recursive: true, mode: 0o700 })
       const tmp = `${o.file}.tmp`
       // Owner-only on a PC that has file modes (like the token file): the history holds file names. (Windows ignores the mode; the state folder is the user's own.)
       writeFileSync(tmp, JSON.stringify({ v: 1, history }), { mode: 0o600 })
@@ -271,4 +272,122 @@ export async function track<T>(log: SyncLog | null | undefined, what: SyncStart,
   }
   t?.done()
   return result
+}
+
+// ---- one log PER PERSON (F-415 slice 2, job 1) ---------------------------------------------------------------------------------------------------------------------------------------------
+// Everyone sees the Sync tab for their own device. A person who is not the first owner has no drive, spool or synced folder on this PC; what the agent does FOR them is what they send through the page (an upload, a new
+// version), through a CRM files service of their own (index.ts `staff`). Each such service gets the log of THAT person, kept in a file of its own: a name can only reach the log of the person whose session made the
+// transfer, by construction (nothing is filtered afterwards, and the route never takes a person from the request). The same bounds as the PC's log apply to every one of them, and the folder is bounded too.
+
+/** How many person logs are kept open in memory at once (the least recently used is written and let go). */
+export const SYNC_LOGS_OPEN = 32
+/** How many person log FILES the folder may hold: past it the oldest are removed (a hub with many people must not grow the folder without limit). */
+export const SYNC_LOGS_FILES = 64
+
+/** A person's id as the CRM gives it: a UUID. Anything else never becomes a file name. */
+const PERSON_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+export interface SyncLogs {
+  /** The log of one person (the id lower-cased and checked); null for anything that is not a person's id. The same object for the same person while it is kept open. */
+  forPerson(id: string): SyncLog | null
+  /**
+   * A log for a person's SERVICE to hold: it finds the person's log each time it is used, so a log that was let go (the least recently used) is opened again and no transfer of that person goes unrecorded.
+   * Null for anything that is not a person's id.
+   */
+  bound(id: string): SyncLog | null
+  /** How many are open now (tests). */
+  openCount(): number
+  /** Writes every open log and lets them go. */
+  closeAll(): void
+}
+
+export interface SyncLogsOptions {
+  /** The folder of the person files (<state>/crm-sync-log). */
+  dir: string
+  now?: () => number
+  open?: number
+  files?: number
+  days?: number
+  log?: { warn(m: string): void }
+}
+
+export function createSyncLogs(o: SyncLogsOptions): SyncLogs {
+  const open = new Map<string, SyncLog>()
+  const maxOpen = Math.max(1, Math.floor(o.open ?? SYNC_LOGS_OPEN))
+  const maxFiles = Math.max(1, Math.floor(o.files ?? SYNC_LOGS_FILES))
+  const keepMs = Math.max(1, o.days ?? CRM_SYNC_DAYS) * DAY_MS
+  const now = o.now ?? Date.now
+  let closed = false
+
+  /**
+   * The folder's bound: a file untouched for longer than the history keeps is empty by now (removed), and past `maxFiles` the oldest go; one that is open is never removed, and neither is the file of the
+   * person being opened right now (`opening`): N2 (Agent 14, 5 Dec), the oldest file in an over-full folder could be the opener's own, and they would lose their history while someone idle kept theirs. Never throws.
+   */
+  function prune(opening: string) {
+    try {
+      const rows = readdirSync(o.dir)
+        .filter(n => n.endsWith('.json') && PERSON_ID.test(n.slice(0, -5)))
+        .map(n => ({ n, id: n.slice(0, -5), at: statSync(path.join(o.dir, n)).mtimeMs }))
+        .filter(r => !open.has(r.id) && r.id !== opening)
+        .sort((a, b) => a.at - b.at)
+      // The opener's own file counts toward the cap (it stays), so the others make room for it.
+      const mine = existsSync(path.join(o.dir, opening + '.json')) ? 1 : 0
+      const total = rows.length + open.size + mine
+      let over = Math.max(0, total - maxFiles)
+      for (const r of rows) {
+        if (over > 0 || now() - r.at > keepMs) {
+          rmSync(path.join(o.dir, r.n), { force: true })
+          over--
+        }
+      }
+    } catch {
+      // the folder is not there yet, or cannot be read: nothing to prune
+    }
+  }
+
+  function forPerson(id: string): SyncLog | null {
+    if (closed || typeof id !== 'string') return null
+    const key = id.toLowerCase()
+    if (!PERSON_ID.test(key)) return null
+    const hit = open.get(key)
+    if (hit) {
+      // most recently used goes last
+      open.delete(key)
+      open.set(key, hit)
+      return hit
+    }
+    prune(key)
+    const made = createSyncLog({ file: path.join(o.dir, key + '.json'), now: o.now, log: o.log })
+    open.set(key, made)
+    if (open.size > maxOpen) {
+      const oldest = open.keys().next().value
+      if (oldest !== undefined) {
+        open.get(oldest)?.close()
+        open.delete(oldest)
+      }
+    }
+    return made
+  }
+
+  return {
+    forPerson,
+    bound(id) {
+      if (typeof id !== 'string') return null
+      const key = id.toLowerCase()
+      if (!PERSON_ID.test(key)) return null
+      const forThem = () => (closed ? null : forPerson(key))
+      return {
+        begin: s => forThem()?.begin(s) ?? null,
+        view: () => forThem()?.view() ?? { active: [], history: [], keep: CRM_SYNC_KEEP, days: CRM_SYNC_DAYS },
+        flush: () => forThem()?.flush(),
+        close: () => undefined,
+      }
+    },
+    openCount: () => open.size,
+    closeAll() {
+      closed = true
+      for (const l of open.values()) l.close()
+      open.clear()
+    },
+  }
 }

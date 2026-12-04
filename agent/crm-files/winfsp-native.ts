@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module'
 import type * as Koffi from 'koffi'
+import { CRM_AGENT_DRIVE_LABEL, CRM_DRIVE_LABEL_MAX } from '../../shared/crm-files.ts'
 import { logError, logPath, logPathError } from './personal-log.ts'
 import { byName, createFsAnswers, dirInfoOf, DIR_INFO_HEADER, FILE_INFO_BYTES, fileInfoInto, filetime, NT, SECURITY_DESCRIPTOR_EVERYONE, VOLUME, WRITE_PART, type FsEntry, type FsOps } from './winfsp-ops.ts'
 
@@ -26,6 +27,33 @@ const VOLUME_PARAMS_BYTES = 504
  * CasePreservedNames 1, UnicodeOnDisk 2, ReadOnlyVolume 9, UmFileContextIsUserContext2 16 ("user mode: FileContext parameter is UserContext2"), UmFileContextIsFullContext 17 (NOT used here).
  */
 export const VOLUME_FLAG_BITS = { casePreservedNames: 1, unicodeOnDisk: 2, readOnlyVolume: 9, umFileContextIsUserContext2: 16 } as const
+
+/**
+ * The path an open handle holds after `from` was renamed to `to` (a file or a folder): the path itself, or a path INSIDE the renamed folder (`from` + a backslash + the rest, which keeps its own spelling),
+ * is moved; any other path (a sibling whose name only STARTS like `from`, for example) is returned as it was. Windows paths ignore case. Pure: nothing is changed here.
+ * A folder with an open handle on it or on anything inside it (a file, a subfolder, a listing, an Explorer window) is refused by WinFsp itself (Access denied: the live test, case (f)), so today only the file's own
+ * handles and the renamed folder's own handles reach this; the rule for a path INSIDE the renamed folder is kept as a safe default (nit C7 of Agent 14's read), so a handle can never keep a folder that is gone.
+ */
+export function pathAfterRename(path: string, from: string, to: string): string {
+  const p = path.toLowerCase()
+  const f = from.toLowerCase()
+  if (p === f) return to
+  if (p.startsWith(f + String.fromCharCode(92))) return to + path.slice(from.length)
+  return path
+}
+
+/** A rename was made: every open handle's path follows it (see pathAfterRename). Returns how many handles moved. Exported so the rule is tested without a mount (nit C8). */
+export function renamePaths(handles: Iterable<{ path: string }>, from: string, to: string): number {
+  let moved = 0
+  for (const h of handles) {
+    const next = pathAfterRename(h.path, from, to)
+    if (next !== h.path) {
+      h.path = next
+      moved++
+    }
+  }
+  return moved
+}
 
 /**
  * Bit 16 is what makes the FileContext of every callback belong to ONE HANDLE. Without it WinFsp keeps the context of a FILE (the one the FIRST Open made) and gives that same value to the callbacks of
@@ -83,13 +111,7 @@ export async function mountNative(o: NativeMountOptions): Promise<NativeMount> {
   const contexts = new Map<number, Context>()
   const writes = o.ops.writes
   let nextContext = 1
-  const label = Buffer.from((o.label ?? VOLUME.label).slice(0, 31), 'utf16le')
-
-  /** A rename was made: the path held by every OTHER open handle on that file follows it (Windows paths ignore case). A folder with files open inside cannot be renamed by Windows, so there is no inside-a-folder case. */
-  const renamePaths = (from: string, to: string) => {
-    const f = from.toLowerCase()
-    for (const x of contexts.values()) if (x.path.toLowerCase() === f) x.path = to
-  }
+  const label = Buffer.from((o.label ?? CRM_AGENT_DRIVE_LABEL).slice(0, CRM_DRIVE_LABEL_MAX), 'utf16le')
 
   // Each callback: never throws into WinFsp (an exception becomes an I/O error), never answers a write with success.
   const guard = <A extends unknown[]>(name: string, fn: (...a: A) => number, failure: number = NT.IO_DEVICE_ERROR) =>
@@ -368,8 +390,8 @@ export async function mountNative(o: NativeMountOptions): Promise<NativeMount> {
         const c = contexts.get(address(ctx))
         if (!c || !writes) return NT.MEDIA_WRITE_PROTECTED
         writes.rename(name, newName, replace !== 0)
-        // every OTHER handle open on the renamed file (or inside the renamed folder) goes on under its new name: with a context per handle each one holds its own path (C2 of Agent 14's read)
-        renamePaths(name, newName)
+        // every OTHER handle open on the renamed file or folder (a folder with a handle open on something inside it is refused by WinFsp itself) goes on under its new name: with a context per handle each one holds its own path (C2 and C7 of Agent 14's read)
+        renamePaths(contexts.values(), name, newName)
         c.path = newName
         return NT.SUCCESS
       }),

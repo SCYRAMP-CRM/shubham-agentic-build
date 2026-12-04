@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import os from 'node:os'
 import path from 'node:path'
 import type { Role, Route } from '../shared/agent-api.ts'
+import { CRM_DRIVE_METHOD_SETTINGS, type CrmDriveMethodSetting } from '../shared/crm-files.ts'
 import { parseIPv4 } from './net.ts'
 
 // The agent's state root, config.json and api-token (agent/SPEC.md › State, config and ports).
@@ -38,6 +39,16 @@ export interface ConfigFile {
   stayReachable: boolean
   /** Stable ports (order od91f): this PC's own four (as the Server gave them) and its two switches; agent/ports/stable.ts. Missing = off, none yet. */
   stablePorts?: StablePortsConfig
+  /**
+   * F-418: how the CRM drive is made on Windows when the owner asks for another way than the in-app drive: "in-app" (also a missing key), "program" (the old host program) or "windows-webdav" (Windows' own WebDAV
+   * mapping). Hand-edited only: no page or route sets it, and nothing falls back to either by itself (shared/crm-files.ts CRM_DRIVE_METHOD_SETTINGS). Read at the agent's start.
+   */
+  crmDriveMethod?: CrmDriveMethodSetting
+  /**
+   * F-418 (D3): NOT a stored key. Set by the reader when "crmDriveMethod" held a value that is not one of the three: it is IGNORED (= "in-app") and this says so in plain words (the key, what was written, the allowed
+   * values). Every other key stays strict: a wrong one still refuses to start. Never written back (a rewrite of config.json drops the typo with it).
+   */
+  crmDriveMethodNote?: string
 }
 
 /** Stable ports (order od91f): `on` = this PC answers on its stable ports, `share` = also on Tailscale; the four ports come all together or not at all. */
@@ -219,6 +230,11 @@ function validate(raw: unknown, file: string): ConfigFile {
     if (typeof raw.stayReachable !== 'boolean') throw bad('stayReachable', 'true or false')
     out.stayReachable = raw.stayReachable
   }
+  if (raw.crmDriveMethod !== undefined) {
+    // D3: the one key that is hand-edited and that never takes the whole agent down: a wrong value is ignored (the in-app drive is used) and told, not thrown.
+    if (CRM_DRIVE_METHOD_SETTINGS.includes(raw.crmDriveMethod as CrmDriveMethodSetting)) out.crmDriveMethod = raw.crmDriveMethod as CrmDriveMethodSetting
+    else out.crmDriveMethodNote = `${file}: "crmDriveMethod" must be ${CRM_DRIVE_METHOD_SETTINGS.map(m => `"${m}"`).join(', ')}, not ${JSON.stringify(raw.crmDriveMethod)}. It is ignored: the in-app drive is used. Fix the file and restart the app.`
+  }
   if (raw.stablePorts !== undefined) {
     const s = raw.stablePorts
     if (!isObject(s)) throw bad('stablePorts', 'an object')
@@ -323,7 +339,11 @@ export function loadConfig(opts: LoadOptions = {}): Config {
   const paths = statePaths(opts.root ?? stateRoot(env), env)
   let file = readConfigFile(paths)
   const role = opts.argv ? roleFromArgs(opts.argv) : null
-  if (role && role !== file.role) file = writeConfigFile(paths, { ...file, role })
+  if (role && role !== file.role) {
+    const note = file.crmDriveMethodNote
+    file = writeConfigFile(paths, { ...file, role })
+    if (note) file = { ...file, crmDriveMethodNote: note } // the typo is not written back, but this start still tells about it
+  }
   return withOverrides(file, paths, env)
 }
 

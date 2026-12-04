@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, s
 import { readFile } from 'node:fs/promises'
 import { homedir, uptime } from 'node:os'
 import path from 'node:path'
-import { CRM_FILES_REASONS, type CrmDriverChoice, type CrmMountStatus, type CrmReveal, type CrmVia } from '../../shared/crm-files.ts'
+import { CRM_AGENT_DRIVE_LABEL, CRM_FILES_REASONS, CRM_METHOD_NAMES, type CrmDriveMethodSetting, type CrmDriveProblem, type CrmDriverChoice, type CrmMountStatus, type CrmReveal, type CrmVia } from '../../shared/crm-files.ts'
 import { startBridge, type Bridge, type BridgeOptions } from './bridge.ts'
 import { createWinDav } from './mount-win-dav.ts'
 import { createWinNative } from './mount-winfsp-native.ts'
@@ -23,6 +23,29 @@ export const DEFAULT_LETTER = 'Y:'
 export const INAPP_MARKER = 'inapp-drive-running.json'
 /** S9a3: a marker older than the PC's last start by more than this is from before it (clock and uptime are only roughly right): ignored. */
 export const BOOT_SLACK_MS = 5000
+/** F-418 (B2): a marker found at the agent's start is ONE unexplained stop (a hard kill, a crash): the drive is started again by itself. This many within CRASH_WINDOW_MS and the in-app drive stays off until the person turns it on again. */
+export const CRASH_LIMIT = 2
+export const CRASH_WINDOW_MS = 60 * 60 * 1000
+/** F-418 (D2): a fault that stops the agent less often than hourly would show the notice for ever, so a second rule: this many within CRASH_DAY_WINDOW_MS is a pattern too. */
+export const CRASH_DAY_LIMIT = 3
+export const CRASH_DAY_WINDOW_MS = 24 * 60 * 60 * 1000
+/** F-418 (D2): the list of counted stops in crm-drive.json is bounded (the newest ones). */
+export const CRASH_KEEP = 6
+
+/**
+ * F-418 (B2 + D2): the breaker's rule, pure. `prior` is the counted stops saved so far (ISO times, any order, anything unreadable ignored), `now` the time of this one. A saved stop counts only while it is
+ * less than a DAY old and not in the future (a clock that went back: dropped, the count starts again); the new list is the ones that count plus this one, the newest CRASH_KEEP of them. It is a pattern (off = true)
+ * when this stop is the CRASH_LIMIT-th within an hour or the CRASH_DAY_LIMIT-th within a day.
+ */
+export function countStop(prior: readonly string[], now: number): { stops: string[]; off: boolean } {
+  const kept = prior
+    .map(t => Date.parse(t))
+    .filter(ms => !Number.isNaN(ms) && ms <= now && now - ms < CRASH_DAY_WINDOW_MS)
+    .sort((a, b) => a - b)
+  const times = [...kept, now]
+  const inHour = times.filter(ms => now - ms < CRASH_WINDOW_MS).length
+  return { stops: times.slice(-CRASH_KEEP).map(ms => new Date(ms).toISOString()), off: inHour >= CRASH_LIMIT || times.length >= CRASH_DAY_LIMIT }
+}
 
 export interface WinMountOptions {
   /** crm-fs.exe (the built host). Missing: "not part of this build". */
@@ -51,10 +74,24 @@ export interface WinMountOptions {
   /** S9a3: when this PC started (ms since 1970); default: now minus the uptime. Tests give a fixed one. */
   bootTimeMs?: () => number
   /**
-   * o6e65 (S4): the CRM files service, for the built-in WebDAV way (no host program, no WinFsp). Left out: only the WinFsp way exists. With it, the drive falls back to Windows' own WebDAV
-   * client where the host program cannot run (Windows' code integrity / Smart App Control blocks it) or WinFsp is missing, and the person can choose either way.
+   * o6e65 (S4): the CRM files service: the in-app drive and Windows' own WebDAV mapping are made from it. Left out: only the Program exists (a test stand-in). F-418: the way is picked by the OS (the in-app drive)
+   * and never changes by itself; the Program and the WebDAV mapping are used only when config.json says so (`method`).
    */
   service?: () => CrmFilesService | null
+  /**
+   * F-418: the explicit, config.json-only way to ask for another method than the in-app drive (shared/crm-files.ts CRM_DRIVE_METHOD_SETTINGS). Left out or 'in-app': the in-app drive, and nothing else is ever
+   * tried by itself. 'program' / 'windows-webdav': that way only (also never with a fallback to another). No page, route or fallback sets it.
+   */
+  method?: CrmDriveMethodSetting
+  /**
+   * F-421: the name the in-app drive carries in the file manager (its volume label): "Shubham Agentic Build" / "Shubham Agentic Dev" (agent/crm-files/drive-label.ts), given by crm-files/index.ts. Left out:
+   * "agent drive": a mount nobody named is a test, rig or scratch mount and never takes the real name. Only the in-app way carries it (the program has its own label; Windows names a WebDAV mapping by its address).
+   */
+  driveName?: string
+  /** F-418 (D3): a plain line about config.json (a "crmDriveMethod" that was not understood and is ignored); shown on the in-app drive's status as a notice, beside the breaker's. */
+  configNote?: string
+  /** Tests: makes the in-app drive for a letter and a name (setLetter makes it again), the way createWinNative would. */
+  nativeFor?: (o: { letter: string; label: string; writable: () => boolean }) => ReturnType<typeof createWinNative>
   /** Tests: the built-in WebDAV side, or its commands (net, sc). */
   dav?: ReturnType<typeof createWinDav>
   /** S9a: the in-process WinFsp drive (the default way): a fake in tests. Made from `service` when left out. */
@@ -91,6 +128,7 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
       // none remembered: Y:
     }
   }
+  const driveName = o.driveName ?? CRM_AGENT_DRIVE_LABEL
   const waitMs = o.waitMs ?? 15_000
   const watchMs = o.watchMs ?? 15_000
   let tag = letter.replace(/[^A-Za-z0-9]/g, '').toUpperCase() || 'Y'
@@ -119,15 +157,23 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
   let child: ChildProcess | null = null
   let bridge: Bridge | null = null
   let starting: Promise<CrmMountStatus> | null = null
+  // F-421: ONE drive per instance, whichever way. start() is already one at a time (`starting`). The settings that take the drive down and bring it up again (the letter, "Save into the drive", the way) are
+  // serialized with each other and first wait for a start that is still going, so a drive that is still starting can never be left behind on the old letter while a new one is made for the new letter.
+  let chain: Promise<unknown> = Promise.resolve()
+  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+    const r = chain.then(fn, fn)
+    chain = r.catch(() => undefined)
+    return r
+  }
+  const settled = async () => {
+    await starting?.catch(() => undefined)
+  }
   let lastFailure: { reason: string; code: CrmMountStatus['reasonCode'] } | null = null
-  /** The host program was refused by Windows (code integrity / Smart App Control, "spawn UNKNOWN", access denied): in automatic mode the built-in WebDAV is used from then on. */
-  let hostBlocked = false
+  // F-418: no flag here switches the way by itself any more (there used to be one for "the host program is blocked" and one for "the in-app drive is broken", each sending the next start to another way).
   let davFailure: { reason: string; code: CrmMountStatus['reasonCode'] } | null = null
-  /** S9a: the in-app WinFsp drive could not start here (WinFsp missing, a letter taken, a failure): in automatic mode the other ways are used from then on. */
-  let nativeBroken = false
   let nativeFailure: { reason: string; code: CrmMountStatus['reasonCode'] } | null = null
   // The two ways that live in this process are made for the current letter; choosing another letter makes them again (only the ones made here, not a stand-in given by a test).
-  const makeNative = () => (o.service && platform === 'win32' ? createWinNative({ letter, service: o.service, log: o.log, writable: () => readState().saves === true, markerFile: path.join(o.dir, INAPP_MARKER), exists: o.driveExists ? async l => o.driveExists!(l) : undefined }) : null)
+  const makeNative = () => (o.nativeFor && platform === 'win32' ? o.nativeFor({ letter, label: driveName, writable: () => readState().saves === true }) : o.service && platform === 'win32' ? createWinNative({ letter, label: driveName, service: o.service, log: o.log, writable: () => readState().saves === true, markerFile: path.join(o.dir, INAPP_MARKER), exists: o.driveExists ? async l => o.driveExists!(l) : undefined }) : null)
   const makeDav = () => (o.service && platform === 'win32' ? createWinDav({ letter, service: o.service, log: o.log, run: o.davRun, driveExists: o.driveExists, exists: o.driveExists ? async l => o.driveExists!(l) : undefined, trace: o.davTrace }) : null)
   const madeNative = o.native === undefined
   const madeDav = o.dav === undefined
@@ -135,15 +181,15 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
   let dav = o.dav ?? (madeDav ? makeDav() : null)
 
   // What the person chose, kept across restarts: on (true: started by hand and left on; false: stopped on purpose; nothing: never touched) and auto (mount by itself; ON unless false).
-  const readState = (): { on?: boolean; auto?: boolean; via?: CrmDriverChoice; crashed?: string; saves?: boolean; letter?: string } => {
+  const readState = (): { on?: boolean; auto?: boolean; crashed?: string; stops?: string[]; saves?: boolean; letter?: string } => {
     try {
-      const j = JSON.parse(readFileSync(stateFile, 'utf8')) as { on?: unknown; auto?: unknown; via?: unknown; crashed?: unknown; saves?: unknown; letter?: unknown }
-      return { letter: typeof j.letter === 'string' ? j.letter : undefined, saves: typeof j.saves === 'boolean' ? j.saves : undefined, crashed: typeof j.crashed === 'string' ? j.crashed : undefined, on: typeof j.on === 'boolean' ? j.on : undefined, auto: typeof j.auto === 'boolean' ? j.auto : undefined, via: j.via === 'native' || j.via === 'winfsp' || j.via === 'webdav' || j.via === 'auto' ? j.via : undefined }
+      const j = JSON.parse(readFileSync(stateFile, 'utf8')) as { on?: unknown; auto?: unknown; crashed?: unknown; stops?: unknown; saves?: unknown; letter?: unknown }
+      return { stops: Array.isArray(j.stops) ? j.stops.filter((t): t is string => typeof t === 'string') : undefined, letter: typeof j.letter === 'string' ? j.letter : undefined, saves: typeof j.saves === 'boolean' ? j.saves : undefined, crashed: typeof j.crashed === 'string' ? j.crashed : undefined, on: typeof j.on === 'boolean' ? j.on : undefined, auto: typeof j.auto === 'boolean' ? j.auto : undefined }
     } catch {
       return {}
     }
   }
-  const remember = (patch: { on?: boolean; auto?: boolean; via?: CrmDriverChoice; crashed?: string | undefined; saves?: boolean; letter?: string }) => {
+  const remember = (patch: { on?: boolean; auto?: boolean; crashed?: string | undefined; stops?: string[] | undefined; saves?: boolean; letter?: string }) => {
     try {
       mkdirSync(o.dir, { recursive: true })
       const tmp = `${stateFile}.tmp`
@@ -154,12 +200,32 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
     }
   }
   // S9a2, the crash breaker: the in-app drive runs inside this process, so a native fault would end the agent. Its marker file (written when it starts, removed when it ends cleanly) still being
-  // here at the agent's start means the agent was stopped while the drive was up: the in-app way is then OFF (remembered), the other ways are used, and the card says so in plain words. It is never
-  // tried again by itself: only the person choosing In-app or Automatic again (setDriver) turns it back on.
-  // S9a3: a marker OLDER THAN THIS PC'S LAST START (an OS shutdown, a power cut, a hard kill of the whole PC) is not a fault of the drive: it is removed silently and changes nothing. A real native
+  // here at the agent's start means the agent was stopped while the drive was up.
+  // F-418 (B2): that alone cannot tell a hard stop (the agent killed by hand, a task ended, a crash of something else) from a fault of the drive, so the first one is only COUNTED: a plain notice, and
+  // the drive is started again by itself (the same way: nothing else is ever tried). The second one within an hour (CRASH_LIMIT, CRASH_WINDOW_MS) is a pattern: the in-app drive is then OFF
+  // (`crashed`, remembered) and stays off until the person presses "use the in-app drive again" (setDriver 'native' or 'auto', which also forgets the count). The count is the list `stops` in crm-drive.json.
+  // S9a3: a marker OLDER THAN THIS PC'S LAST START (an OS shutdown, a power cut, a hard kill of the whole PC) is not a fault of the drive: it is removed silently and changes nothing, counts nothing. A real native
   // fault ends the agent without a reboot, so its marker is newer than the boot and is still caught (and if the drive faults again, the new marker catches that). A marker with no readable time
   // is dated by the file's own time.
   const markerPath = path.join(o.dir, INAPP_MARKER)
+  /** A calm line for the page when the last stop was not clean but the drive is being started again (null otherwise). */
+  let notice: string | null = null
+  const stoppedNotice = (when: string | null) =>
+    `The app was stopped while the in-app drive was up${when ? ` (${when})` : ''}, so the drive is being started again. If that happens again soon (twice within an hour, or three times within a day), the drive stays off until you turn it on again.`
+  // F-418 (D1): the OLD breaker (before this one) kept ONE timestamp, `crashed`, and switched the in-app way off at the first find. A file that still has it and no list of counted stops is that: it was ONE stop,
+  // not a pattern. Once, here: the flag is cleared, the stop is counted (dated at the flag's own time when that is within the hour, else not counted: it is old, or from a clock that was wrong), the plain notice is
+  // shown and the drive is started again by the normal start (where WinFsp is missing the status then says so with its one fix; nothing else is tried). A file this breaker wrote itself always has its list.
+  if (native) {
+    const legacy = readState()
+    if (legacy.crashed !== undefined && (legacy.stops?.length ?? 0) === 0) {
+      const at = Date.parse(legacy.crashed)
+      const now = Date.now()
+      const counts = !Number.isNaN(at) && at <= now && now - at < CRASH_WINDOW_MS
+      remember({ crashed: undefined, stops: counts ? [new Date(at).toISOString()] : undefined })
+      notice = stoppedNotice(Number.isNaN(at) ? null : legacy.crashed)
+      o.log?.warn(`crm drive: an old "the in-app drive is off" flag (${legacy.crashed}) was found without a count: it counts as one stop; the drive is started again`)
+    }
+  }
   if (native && existsSync(markerPath)) {
     let when: string | null = null
     try {
@@ -179,14 +245,21 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
     }
     const boot = (o.bootTimeMs ?? (() => Date.now() - uptime() * 1000))()
     const beforeBoot = at < boot - BOOT_SLACK_MS
-    if (!beforeBoot) remember({ crashed: when ?? new Date(at).toISOString() })
+    let off = false
+    if (!beforeBoot) {
+      const counted = countStop(readState().stops ?? [], Date.now())
+      off = counted.off
+      remember({ stops: counted.stops, ...(off ? { crashed: when ?? new Date(at).toISOString() } : {}) })
+      if (!off) notice = stoppedNotice(when)
+    }
     try {
       rmSync(markerPath, { force: true })
     } catch {
-      // the choice is remembered (or not needed); the marker would only be found again
+      // the count is remembered (or not needed); the marker would only be counted again
     }
     if (beforeBoot) o.log?.info(`crm drive: an old in-app drive marker from before this PC started (${when}) was removed; nothing is off`)
-    else o.log?.warn(`crm drive: the in-app drive was up when the agent stopped last time (${when}); it is off until it is chosen again`)
+    else if (off) o.log?.warn(`crm drive: the in-app drive was up when the agent stopped too often (last: ${when}); it is off until it is chosen again`)
+    else o.log?.warn(`crm drive: the in-app drive was up when the agent stopped last time (${when}); counted once, starting it again`)
   }
   const autoOn = () => readState().auto !== false
   /** Should the drive be up now, by what the person chose? Started by hand and left on: yes. Stopped on purpose: no. Nothing chosen: yes while "mount by itself" is on. */
@@ -209,18 +282,25 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
   const nativeAlive = () => native !== null && native.alive()
   /** The way that lives inside this process (its letter must never be asked with a synchronous call). */
   const anyAlive = () => alive() || davAlive() || nativeAlive()
-  /** Which way is (or would be) used now: by the choice, and in automatic mode by whether the host program can run here. */
+  /**
+   * F-418: which way is (or would be) used now. THE OS PICKS: on Windows it is the in-app drive, always; the only other way is the one the owner wrote in config.json ("crmDriveMethod": 'program' or
+   * 'windows-webdav', passed here as `method`). It never depends on what failed, what the person chose on a page (the old `via` in crm-drive.json is ignored) or whether a host program can run:
+   * the in-app drive that cannot start says why and what fixes it (status().problem), and nothing else is tried until the person presses that fix.
+   * Where there is no in-app drive made at all (only a test stand-in, or a build without a service) the Program is the only way left, as before.
+   */
   const via = (): CrmVia => {
     if (nativeAlive()) return 'native'
     if (davAlive()) return 'webdav'
     if (alive()) return 'winfsp'
-    const choice = readState().via ?? 'auto'
-    if (native && readState().crashed === undefined && (choice === 'native' || (choice === 'auto' && !nativeBroken))) return 'native'
-    if (!dav) return 'winfsp'
-    if (choice === 'webdav') return 'webdav'
-    if (choice === 'winfsp') return 'winfsp'
-    return hostBlocked || !existsSync(o.exe) || !existsSync(dll) ? 'webdav' : 'winfsp'
+    if (o.method === 'program') return 'winfsp'
+    if (o.method === 'windows-webdav' && dav) return 'webdav'
+    return native ? 'native' : 'winfsp'
   }
+  /** B2: the in-app drive was stopped without a clean end twice within an hour: it is off until the person turns it on again (setDriver 'native' / 'auto'). */
+  const inAppOff = () => readState().crashed !== undefined
+
+  /** F-418: the method fields of the status: the way in use, in the page's words (the OS picked it; the two others only by the owner's hand-edited config.json). */
+  const describe = (m: 'in-app' | 'webdav' | 'program') => ({ method: m, methodName: CRM_METHOD_NAMES[m] })
 
   async function status(): Promise<CrmMountStatus> {
     const way = via()
@@ -238,19 +318,24 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
       recoveredDir: way === 'winfsp' ? recoveredDir : undefined,
       mountVia: dav || native ? way : undefined,
       inAppCrash: native ? readState().crashed : undefined,
-      driverChoice: dav || native ? (readState().via ?? 'auto') : undefined,
+      // F-418: the old page's picker: nobody chooses any more, the OS picked; it says so (the old values are kept only so an older page keeps drawing)
+      driverChoice: dav || native ? way : undefined,
     }
     if (platform !== 'win32') return { ...base, waiting: 0, autoMount: undefined, pendingDir: undefined, recoveredDir: undefined, mountVia: undefined, driverChoice: undefined, supported: false, driver: 'unsupported', running: false, mounted: false, reason: CRM_FILES_REASONS.unsupported, reasonCode: 'unsupported', installable: false }
     if (way === 'native') {
-      // The in-app WinFsp way: what can stop it is WinFsp missing, the CRM sign-in, a letter held by something else; never a synchronous file call on the letter.
+      // The in-app WinFsp way: what can stop it is WinFsp missing, the CRM sign-in, a letter held by something else, the breaker (B2); never a synchronous file call on the letter.
+      // F-418: whatever stops it comes with its ONE fix (problem), and nothing else is tried: the drive stays off until the person presses it.
       const mountedNative = nativeAlive()
       let reasonN: string | null = null
       let codeN: CrmMountStatus['reasonCode'] = null
-      if (!native!.available()) [reasonN, codeN] = [CRM_FILES_REASONS.winfspMissing, 'driver-missing']
+      let fixN: CrmDriveProblem['fix'] = null
+      if (!native!.available()) [reasonN, codeN, fixN] = [CRM_FILES_REASONS.winfspMissing, 'driver-missing', 'install-winfsp']
+      else if (inAppOff() && !mountedNative) [reasonN, codeN, fixN] = [CRM_FILES_REASONS.inAppOff, 'failed', 'use-in-app-again']
       else if (!o.signedIn()) [reasonN, codeN] = [CRM_FILES_REASONS.signedOut, 'crm-signin']
-      else if (!mountedNative && !nativeFailure && (await native!.answers())) [reasonN, codeN] = [CRM_FILES_REASONS.letterTaken.replace('Y:', letter), 'letter-taken']
-      else if (nativeFailure && !mountedNative) [reasonN, codeN] = [nativeFailure.reason, nativeFailure.code]
-      return { ...base, supported: true, driver: native!.available() ? 'installed' : 'missing', running: mountedNative, mounted: mountedNative, reason: mountedNative ? null : reasonN, reasonCode: mountedNative ? null : codeN }
+      else if (!mountedNative && !nativeFailure && (await native!.answers())) [reasonN, codeN, fixN] = [CRM_FILES_REASONS.letterTaken.replace('Y:', letter), 'letter-taken', 'other-letter']
+      else if (nativeFailure && !mountedNative) [reasonN, codeN, fixN] = [nativeFailure.reason, nativeFailure.code, nativeFailure.code === 'letter-taken' ? 'other-letter' : nativeFailure.code === 'driver-missing' ? 'install-winfsp' : 'use-in-app-again']
+      const problemN: CrmDriveProblem | null = mountedNative || !reasonN || codeN === 'crm-signin' ? null : { reason: reasonN, fix: fixN }
+      return { ...base, ...describe('in-app'), driveName, supported: true, driver: native!.available() ? 'installed' : 'missing', running: mountedNative, mounted: mountedNative, reason: mountedNative ? null : reasonN, reasonCode: mountedNative ? null : codeN, problem: problemN, notice: [o.configNote, problemN ? null : notice].filter(Boolean).join(' ') || null }
     }
     if (way === 'webdav') {
       // The built-in WebDAV way: nothing to install; what can stop it is the CRM sign-in, a letter held by something else, or Windows' WebClient service being stopped.
@@ -261,7 +346,7 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
       if (!o.signedIn()) [reasonDav, codeDav] = [CRM_FILES_REASONS.signedOut, 'crm-signin']
       else if (!davAlive() && !davFailure && (await dav!.answers())) [reasonDav, codeDav] = [CRM_FILES_REASONS.letterTaken.replace('Y:', letter), 'letter-taken']
       else if (davFailure && !davAlive()) [reasonDav, codeDav] = [davFailure.reason, davFailure.code]
-      return { ...base, supported: true, driver: 'installed', running: davAlive(), mounted: mountedDav, reason: mountedDav ? null : reasonDav, reasonCode: mountedDav ? null : codeDav }
+      return { ...base, ...describe('webdav'), supported: true, driver: 'installed', running: davAlive(), mounted: mountedDav, reason: mountedDav ? null : reasonDav, reasonCode: mountedDav ? null : codeDav, problem: mountedDav || !reasonDav || codeDav === 'crm-signin' ? null : { reason: reasonDav, fix: null }, notice: null }
     }
     const hostThere = existsSync(o.exe)
     const driverThere = existsSync(dll)
@@ -273,7 +358,7 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
     else if (!o.signedIn()) [reason, code] = [CRM_FILES_REASONS.signedOut, 'crm-signin']
     else if (!alive() && driveExists(letter)) [reason, code] = [CRM_FILES_REASONS.letterTaken.replace('Y:', letter), 'letter-taken']
     else if (lastFailure && !alive()) [reason, code] = [lastFailure.reason, lastFailure.code]
-    return { ...base, supported: hostThere, driver: driverThere ? 'installed' : 'missing', running: alive(), mounted, reason: mounted ? null : reason, reasonCode: mounted ? null : code }
+    return { ...base, ...describe('program'), supported: hostThere, driver: driverThere ? 'installed' : 'missing', running: alive(), mounted, reason: mounted ? null : reason, reasonCode: mounted ? null : code, problem: mounted || !reason || code === 'crm-signin' ? null : { reason, fix: null }, notice: null }
   }
 
   /** The built-in WebDAV way: serve and map. Remembered as on only when started by hand. */
@@ -286,17 +371,13 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
     return status()
   }
 
-  /** The in-app WinFsp way. Returns null when (in automatic mode) it could not start and the next way should be tried now. */
-  async function startNative(how: { auto?: boolean }): Promise<CrmMountStatus | null> {
+  /** The in-app WinFsp way. F-418: when it cannot start the status says why with its ONE fix (status().problem) and NOTHING ELSE is tried; while the breaker (B2) has it off it is not even attempted. */
+  async function startNative(how: { auto?: boolean }): Promise<CrmMountStatus> {
     nativeFailure = null
-    if (!o.signedIn()) return status()
+    if (inAppOff() || !o.signedIn()) return status()
     const r = await native!.start()
     if (!r.ok) {
-      if ((readState().via ?? 'auto') === 'auto') {
-        o.log?.warn(`crm drive: the in-app drive could not start (${r.code}); trying the other ways`)
-        nativeBroken = true
-        return null
-      }
+      o.log?.warn(`crm drive: the in-app drive could not start (${r.code}); nothing else is tried, the page shows the fix`)
       nativeFailure = { reason: r.reason, code: r.code }
     } else if (!how.auto) remember({ on: true })
     return status()
@@ -306,10 +387,7 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
     if (anyAlive()) return status()
     starting ??= (async () => {
       lastFailure = null
-      if (via() === 'native') {
-        const r = await startNative(how)
-        if (r) return r
-      }
+      if (via() === 'native') return startNative(how)
       if (via() === 'webdav') return startDav(how)
       const st = await status()
       if (st.reasonCode && st.reasonCode !== 'failed') return st
@@ -338,8 +416,7 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
         })
         c.once('error', e => {
           lastFailure = { reason: `The CRM drive program could not start (${(e as NodeJS.ErrnoException).code ?? 'error'}).`, code: 'failed' }
-          // Windows refused to run it (code integrity / Smart App Control: UNKNOWN, or access denied): in automatic mode the built-in WebDAV takes over.
-          if (['UNKNOWN', 'EACCES', 'EPERM'].includes(String((e as NodeJS.ErrnoException).code))) hostBlocked = true
+          // Windows may refuse to run it (code integrity / Smart App Control: UNKNOWN, or access denied): that is said as it is; F-418: no other way takes over.
           if (child === c) child = null
         })
         // Started by hand it is remembered as on; started by itself it is not (the person never asked).
@@ -350,16 +427,9 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
         if (!alive()) lastFailure ??= { reason: 'The CRM drive program stopped right after it started. Is WinFsp installed properly?', code: 'failed' }
       } catch (e) {
         lastFailure = { reason: `The CRM drive could not start (${(e as Error).message.slice(0, 80)}).`, code: 'failed' }
-        // spawn itself refused (what Windows' code integrity answers for an unsigned program: "spawn UNKNOWN"): the host cannot run here.
-        if (['UNKNOWN', 'EACCES', 'EPERM'].includes(String((e as NodeJS.ErrnoException).code))) hostBlocked = true
+        // spawn itself refused (what Windows' code integrity answers for an unsigned program: "spawn UNKNOWN"): the host cannot run here, and that is what the status says.
         await bridge?.close().catch(() => undefined)
         bridge = null
-      }
-      // The host program could not run here (Windows refused it): in automatic mode, use the built-in WebDAV instead, now.
-      if (!alive() && hostBlocked && dav && (readState().via ?? 'auto') === 'auto') {
-        o.log?.warn('crm drive: Windows refused the drive program; using the built-in WebDAV')
-        lastFailure = null
-        return startDav(how)
       }
       return status()
     })().finally(() => (starting = null))
@@ -430,40 +500,44 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
      * S9b: "Save into the drive": whether the in-app drive takes saves (a save goes into the CRM). OFF unless the person turns it on. It is applied when the drive starts, so changing it takes the
      * in-app drive down and, if it was up, brings it up again.
      */
-    async setSaves(on: boolean) {
-      if (!native) throw new CrmFilesError(400, 'unsupported', CRM_FILES_REASONS.unsupported)
-      const was = nativeAlive()
-      remember({ saves: on })
-      if (was) {
-        await end()
-        await start({ auto: readState().on !== true }).catch(() => undefined)
-      }
-      return status()
+    setSaves(on: boolean) {
+      return serial(async () => {
+        if (!native) throw new CrmFilesError(400, 'unsupported', CRM_FILES_REASONS.unsupported)
+        await settled()
+        const was = nativeAlive()
+        remember({ saves: on })
+        if (was) {
+          await end()
+          await start({ auto: readState().on !== true }).catch(() => undefined)
+        }
+        return status()
+      })
     },
     /**
      * S2: the drive letter. Y: unless the person chose another one that is FREE: a letter something else holds (a disk, a network drive, another mapping) is never used. Applied now: a drive that is up is
      * taken down and brought up on the new letter.
      */
-    async setLetter(next: string) {
-      const l = next.trim().toUpperCase()
-      if (!LETTER.test(l)) throw new CrmFilesError(400, 'failed', 'A drive letter is D: to Z:.')
-      if (!(native || dav)) throw new CrmFilesError(400, 'unsupported', CRM_FILES_REASONS.unsupported)
-      if (l === letter) return status()
-      if (await letterTaken(l)) throw new CrmFilesError(409, 'failed', CRM_FILES_REASONS.letterTaken.replace('Y:', l))
-      const was = anyAlive()
-      if (was) await end()
-      remember({ letter: l })
-      letter = l
-      tag = letter.replace(/[^A-Za-z0-9]/g, '').toUpperCase() || 'Y'
-      pendingDir = path.join(hostState, `pending-${tag}`)
-      recoveredDir = path.join(hostState, `recovered-${tag}`)
-      if (madeNative) native = makeNative()
-      if (madeDav) dav = makeDav()
-      hostBlocked = false
-      nativeBroken = false
-      autoTries = 0
-      if (was || (shouldRun() && o.signedIn())) await start({ auto: readState().on !== true }).catch(() => undefined)
-      return status()
+    setLetter(next: string) {
+      return serial(async () => {
+        const l = next.trim().toUpperCase()
+        if (!LETTER.test(l)) throw new CrmFilesError(400, 'failed', 'A drive letter is D: to Z:.')
+        if (!(native || dav)) throw new CrmFilesError(400, 'unsupported', CRM_FILES_REASONS.unsupported)
+        await settled()
+        if (l === letter) return status()
+        if (await letterTaken(l)) throw new CrmFilesError(409, 'failed', CRM_FILES_REASONS.letterTaken.replace('Y:', l))
+        const was = anyAlive()
+        if (was) await end()
+        remember({ letter: l })
+        letter = l
+        tag = letter.replace(/[^A-Za-z0-9]/g, '').toUpperCase() || 'Y'
+        pendingDir = path.join(hostState, `pending-${tag}`)
+        recoveredDir = path.join(hostState, `recovered-${tag}`)
+        if (madeNative) native = makeNative()
+        if (madeDav) dav = makeDav()
+        autoTries = 0
+        if (was || (shouldRun() && o.signedIn())) await start({ auto: readState().on !== true }).catch(() => undefined)
+        return status()
+      })
     },
     /** S2: the letter in use and the ones that are free right now (D: to Z:, none of them held by anything). */
     async letters() {
@@ -476,18 +550,23 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
       )
       return { current: letter, free: free.sort() }
     },
-    /** o6e65 (S4): how the drive is made: WinFsp, Windows' built-in WebDAV, or automatic. Changing it takes the drive down and, if it should be up, brings it up the new way. Without the WebDAV side only WinFsp exists. */
-    async setDriver(next: CrmDriverChoice) {
-      if ((!dav && next === 'webdav') || (!native && next === 'native')) throw new CrmFilesError(400, 'unsupported', CRM_FILES_REASONS.unsupported)
-      const was = anyAlive()
-      // Choosing In-app or Automatic again is the person's word that the in-app way may be tried again.
-      remember({ via: next, ...(next === 'native' || next === 'auto' ? { crashed: undefined } : {}) })
-      hostBlocked = false
-      nativeBroken = false
-      autoTries = 0
-      if (was) await end()
-      if (was || (shouldRun() && o.signedIn())) await start({ auto: readState().on !== true }).catch(() => undefined)
-      return status()
+    /**
+     * F-418: "use the in-app drive again" (the fix of a stopped in-app drive). The OS picks the way, so there is nothing to choose: 'native' and 'auto' (kept for old callers) both mean the in-app drive:
+     * the breaker's count and its OFF are forgotten, whatever was held in the way is taken down, and the drive is started (if it should be up). 'winfsp' and 'webdav' (the old picker's other ways) are
+     * refused plainly (409, CRM_FILES_REASONS.methodByOs): nothing is changed. Without an in-app drive made here (no service) 'native' is unsupported, as before.
+     */
+    setDriver(next: CrmDriverChoice) {
+      if (next === 'winfsp' || next === 'webdav') return Promise.reject(new CrmFilesError(409, 'failed', CRM_FILES_REASONS.methodByOs))
+      return serial(async () => {
+        if (!native) throw new CrmFilesError(400, 'unsupported', CRM_FILES_REASONS.unsupported)
+        const was = anyAlive() // a start still going is the one drive: start() below returns it, it is not made twice
+        remember({ crashed: undefined, stops: undefined })
+        notice = null
+        autoTries = 0
+        if (was) await end()
+        if (was || (shouldRun() && o.signedIn())) await start({ auto: readState().on !== true }).catch(() => undefined)
+        return status()
+      })
     },
     /** o6e65: File Explorer on the drive, or on the waiting or recovered saves. Three fixed places; nothing from outside decides the path. */
     async reveal(what: CrmReveal) {
@@ -517,7 +596,7 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
         try {
           rmSync(path.join(o.dir, INAPP_MARKER), { force: true })
         } catch {
-          // a marker that cannot be removed only keeps the in-app way off: the safe side
+          // a marker that cannot be removed is only counted as one more stop at the next start (never an OFF by itself): the safe side
         }
       }
       if (timer) clearInterval(timer)

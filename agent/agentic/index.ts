@@ -681,6 +681,10 @@ export interface AgenticOptions {
   whatsapp?: () => WaTools | null
   /** F-126: this PC's way to mount the CRM files (Linux brings its own: loopback WebDAV + gvfs). Left out on Windows, where crm-fs.exe through WinFsp is used. */
   crmFilesMountDriver?: CrmFilesModuleOptions['mountDriver']
+  /** F-418: config.json "crmDriveMethod" for the Windows drive (the OS picks the in-app drive when this is left out). */
+  crmFilesDriveMethod?: CrmFilesModuleOptions['driveMethod']
+  /** F-418 (D3): why config.json's "crmDriveMethod" was ignored (shown on the drive card as a notice), when it was. */
+  crmFilesDriveMethodNote?: CrmFilesModuleOptions['driveMethodNote']
 }
 
 export interface Agentic {
@@ -1376,7 +1380,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
   const accountsPlatforms = createAccountsPlatforms({ dir: path.join(o.dir, '..'), log: o.log, open: o.accountsDbOpen })
   const codebaseImport = createCodebaseImport({ proxy: crmProxy, dir: path.join(o.dir, '..'), log: o.log, open: o.accountsDbOpen })
   // F-126: the CRM's files in this app, and this PC's mount of them (the drive comes back by itself if it was on).
-  const crmFiles = createCrmFilesModule({ dir: o.dir, proxy: crmProxy, root: path.resolve(import.meta.dirname, '..', '..'), mountDriver: o.crmFilesMountDriver, log: o.log, viewerSession: o.auth ? h => o.auth!.viewerCrm(h) : undefined, auth: o.auth })
+  const crmFiles = createCrmFilesModule({ dir: o.dir, proxy: crmProxy, root: path.resolve(import.meta.dirname, '..', '..'), mountDriver: o.crmFilesMountDriver, driveMethod: o.crmFilesDriveMethod, driveMethodNote: o.crmFilesDriveMethodNote, log: o.log, viewerSession: o.auth ? h => o.auth!.viewerCrm(h) : undefined, auth: o.auth })
   // Order o5dc4: the Browser: one headless Chrome/Edge on this PC, started only when asked (agent/browser/host.ts), its own profile under <agentic>/browser.
   const browser = createBrowserHost({ dir: path.join(o.dir, 'browser'), log: line => o.log?.info(line) })
   void crmFiles.resume().catch(() => undefined)

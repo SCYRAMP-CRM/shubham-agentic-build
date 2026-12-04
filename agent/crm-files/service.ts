@@ -3,6 +3,7 @@ import {
   blockedKind,
   CRM_FILES_MAX_UPLOAD,
   CRM_FILES_REASONS,
+  CRM_METHOD_NAMES,
   type CrmUploadKind,
   type CrmChildren,
   type CrmFilesErrorCode,
@@ -78,6 +79,15 @@ export interface MountDriver {
   letters?(): Promise<{ current: string; free: string[] }>
   /** o6e65 (Windows): open File Explorer on the drive, or on the waiting or recovered saves folder. Takes no path. */
   reveal?(what: CrmReveal): Promise<void>
+}
+
+/**
+ * F-418: the status of a PC that has no drive of ours (the OS picks the method, and for this OS it is none): a Mac says so in plain words (no CRM drive for Mac yet; the files can still be browsed on the page);
+ * any other system without a driver says it is not supported. Left alone: no button (nothing on a page can fix it), problem carries the reason with no fix.
+ */
+export function noDriveStatus(platform: NodeJS.Platform = process.platform): CrmMountStatus {
+  const reason = platform === 'darwin' ? CRM_FILES_REASONS.noMacDrive : CRM_FILES_REASONS.unsupported
+  return { supported: false, driver: 'unsupported', driverName: '', running: false, mounted: false, where: '', reason, reasonCode: 'unsupported', installable: false, writable: true, waiting: 0, method: 'none', methodName: CRM_METHOD_NAMES.none, problem: { reason, fix: null }, notice: null }
 }
 
 export interface CrmFilesOptions {
@@ -447,7 +457,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
   const client = o.client
 
   const noMount: MountDriver = {
-    status: async () => ({ supported: false, driver: 'unsupported', driverName: '', running: false, mounted: false, where: '', reason: CRM_FILES_REASONS.unsupported, reasonCode: 'unsupported', installable: false, writable: true, waiting: 0 }),
+    status: async () => noDriveStatus(),
     start: async () => noMount.status(),
     stop: async () => noMount.status(),
   }

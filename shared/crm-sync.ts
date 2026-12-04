@@ -165,11 +165,15 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
  * `known` is false when the agent could not say what is syncing (an older agent, or it did not answer): then "Nothing is syncing" is never said (it would be a guess); the cards below say the rest.
  * `calm` is true only when there is nothing going on and nothing that needs a look.
  */
-export function syncHeadline(n: { active: number; waiting: number; problems: number; known?: boolean }): { line: string; calm: boolean } {
+export function syncHeadline(n: { active: number; waiting: number; problems: number; known?: boolean; own?: boolean; failed?: number }): { line: string; calm: boolean } {
   if (n.active > 0) return { line: `${plural(n.active, 'file', 'files')} syncing now`, calm: false }
   if (n.known === false) return { line: 'What is syncing is not known right now.', calm: false }
   if (n.problems > 0) return { line: `Nothing is syncing. ${plural(n.problems, 'file needs', 'files need')} a look.`, calm: false }
   if (n.waiting > 0) return { line: `Nothing is syncing right now. ${plural(n.waiting, 'save waits', 'saves wait')} for the CRM.`, calm: false }
+  // `own`: a person's own Sync tab (what they sent through the page): it cannot speak for the PC's drive. It has no waiting list, so a file of theirs that did not go up is only in their History: the line never says
+  // "up to date" over it (N4, Agent 14, 5 Dec) and says how many, so they look.
+  if (n.own === true && (n.failed ?? 0) > 0) return { line: `Nothing is syncing. ${plural(n.failed ?? 0, 'file you sent did not go up', 'files you sent did not go up')}: see History.`, calm: false }
+  if (n.own === true) return { line: 'Nothing is syncing. Everything you sent through this page is up to date.', calm: true }
   return { line: 'Nothing is syncing. Everything on this PC is up to date.', calm: true }
 }
 
@@ -178,6 +182,9 @@ export function syncPercent(a: Pick<CrmSyncActive, 'size' | 'bytes'>): number | 
   if (a.size === null || a.bytes === null || a.size <= 0) return null
   return Math.max(0, Math.min(100, Math.floor((a.bytes / a.size) * 100)))
 }
+
+/** The one plain line a person's own Sync tab says first, so nobody thinks the drive is idle (the Lead's wording). */
+export const SYNC_OWN_LINE = "This shows what you send through this page. This PC's own drive and waiting list are kept by an owner."
 
 export const syncDirectionWords = (d: CrmSyncDirection): string => (d === 'up' ? 'Up to the CRM' : 'Down from the CRM')
 

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { access } from 'node:fs/promises'
 import { Worker } from 'node:worker_threads'
-import { CRM_FILES_REASONS, type CrmMountStatus } from '../../shared/crm-files.ts'
+import { CRM_AGENT_DRIVE_LABEL, CRM_FILES_REASONS, type CrmMountStatus } from '../../shared/crm-files.ts'
 import type { CrmFilesService } from './service.ts'
 import { answerBridgeRequest, newBridgeBuffers, type BridgeBuffers, type BridgeRequest } from './winfsp-bridge.ts'
 import { createCrmFsHandler } from './winfsp-crm.ts'
@@ -30,6 +30,11 @@ export interface NativeOptions {
    * native fault would end the agent; the file is then still there at the next start, which tells mount-win.ts to keep the in-app way OFF instead of looping.
    */
   markerFile?: string
+  /**
+   * F-421: the volume label (the name the drive carries in the file manager). Left out = "agent drive": a mount nobody named is a test, rig or scratch mount, never the real name (the real one is given by
+   * mount-win.ts from drive-label.ts, "Shubham Agentic Build" / "Shubham Agentic Dev").
+   */
+  label?: string
   /** Tests: another worker (a fake), and the file system's answers about the letter. */
   /** The "Save into the drive" setting, read when the drive starts. Left out = OFF: read-only, exactly as before the saves existed. */
   writable?: () => boolean
@@ -113,7 +118,7 @@ export function createWinNative(o: NativeOptions) {
       exited = false
       // From here until a clean end the marker says "the in-app drive is (being) served by this process".
       writeMarker()
-      const w = (worker = (o.createWorker ?? make)({ bufs, letter, dll, label: 'CRM files', writable }))
+      const w = (worker = (o.createWorker ?? make)({ bufs, letter, dll, label: o.label ?? CRM_AGENT_DRIVE_LABEL, writable }))
       return await new Promise<NativeStart>(resolve => {
         let settled = false
         const settle = (r: NativeStart) => {

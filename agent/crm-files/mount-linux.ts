@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
-import { CRM_FILES_REASONS, type CrmMountStatus } from '../../shared/crm-files.ts'
+import { CRM_FILES_REASONS, CRM_METHOD_NAMES, type CrmMountStatus } from '../../shared/crm-files.ts'
 import { createCrmDav, CRM_DAV_BASE } from './dav-crm.ts'
 import { readProcNet, sameUser } from './peer-linux.ts'
 import type { CrmFilesService, MountDriver } from './service.ts'
@@ -118,20 +118,27 @@ export function createLinuxMount(o: LinuxMountOptions): MountDriver & { resume()
     }
   }
 
-  const base = (over: Partial<CrmMountStatus>): CrmMountStatus => ({
-    supported: true,
-    driver: 'installed',
-    driverName: DRIVER,
-    running: server !== null,
-    mounted: false,
-    where: WHERE,
-    reason: null,
-    reasonCode: null,
-    installable: false,
-    writable: true,
-    waiting: 0,
-    ...over,
-  })
+  // F-418: the method on Linux is the app's own WebDAV server mounted by gvfs (picked by the OS, never changed by itself); a reason has no button here: nothing on a page fixes gvfs or a missing desktop.
+  const base = (over: Partial<CrmMountStatus>): CrmMountStatus => {
+    const st: CrmMountStatus = {
+      supported: true,
+      driver: 'installed',
+      driverName: DRIVER,
+      running: server !== null,
+      mounted: false,
+      where: WHERE,
+      reason: null,
+      reasonCode: null,
+      installable: false,
+      writable: true,
+      waiting: 0,
+      method: 'webdav',
+      methodName: CRM_METHOD_NAMES.webdav,
+      notice: null,
+      ...over,
+    }
+    return { ...st, problem: st.mounted || !st.reason || st.reasonCode === 'crm-signin' ? null : { reason: st.reason, fix: null } }
+  }
 
   /** What stops the drive before anything is tried, or null. */
   function blocker(): { status: CrmMountStatus } | { g: string; e: NodeJS.ProcessEnv } {

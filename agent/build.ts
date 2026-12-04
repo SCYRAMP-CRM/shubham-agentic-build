@@ -195,6 +195,20 @@ const withoutChanges = (r: PublishRecord): PublishRecord => {
   return copy
 }
 
+/**
+ * F-020 / F-421: the release a folder runs as (its RELEASE.json, checked), or null (Dev: none there). The ONE rule for "a build or Dev": createBuild uses it, and so does the name of the CRM drive
+ * (agent/crm-files/drive-label.ts: "Shubham Agentic Build" or "Shubham Agentic Dev").
+ */
+export function readRelease(root: string): BuildVersion | null {
+  const file = path.join(root, 'RELEASE.json')
+  return existsSync(file) ? parseVersion(readFileSync(file, 'utf8')) : null
+}
+
+/** What a folder runs as: 'build' (a release is there) or 'dev'. */
+export function kindOfRoot(root: string): 'build' | 'dev' {
+  return readRelease(root) ? 'build' : 'dev'
+}
+
 /** A RELEASE.json's contents, checked; null when it isn't one. */
 export function parseVersion(text: string): BuildVersion | null {
   let v: unknown
@@ -276,9 +290,8 @@ export function createBuild(o: BuildOptions): Build {
   const git = o.git ?? runGit
   const log = o.log
   const historyDir = o.publishHistoryDir ?? path.join(o.root, '.publish-history')
-  const releaseFile = path.join(o.root, 'RELEASE.json')
-  const current = existsSync(releaseFile) ? parseVersion(readFileSync(releaseFile, 'utf8')) : null
-  const kind: BuildInfo['kind'] = current ? 'build' : 'dev'
+  const current = readRelease(o.root)
+  const kind: BuildInfo['kind'] = current ? 'build' : 'dev' // = kindOfRoot(o.root), without reading the file twice
   const isClone = existsSync(path.join(o.root, '.git'))
   const cannot =
     kind !== 'build'

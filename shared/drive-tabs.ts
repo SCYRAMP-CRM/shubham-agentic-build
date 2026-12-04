@@ -16,10 +16,43 @@ export const DRIVE_TAB_IDS: readonly DriveTabId[] = DRIVE_TABS.map(t => t.id)
 export const DRIVE_TAB_DEFAULT: DriveTabId = 'files'
 
 /**
- * Who is offered the tabs: the FIRST owner only, because the Sync tab's route (GET sync/log) answers only him (by his id, as the waiting list does: another person, a second owner included, is refused with
- * 403 admin-only). A second owner or any other person sees the CRM files page as before, with no strip, and the Sync route is never asked for them (it would be refused every 2 seconds).
+ * Who is who on /drive (F-415 slice 2, his rule: "everyone should be able to see the sync tab for a device or at least their own device"). Three kinds of signed-in person, by the app's own rules:
+ *  - 'owner': the FIRST owner (Shubham, by his id; an administrator who sees all). This PC's drive, waiting list, synced folder and settings are his.
+ *  - 'second-owner': an administrator who is not the first owner (owners.json). On the PC's own things he is a person like any other: the agent refuses him them (403 admin-only).
+ *  - 'member': any other signed-in person.
+ * A client seat cannot sign in to the app at all, and nobody signed in is refused by the agent, so neither has a role (null).
  */
-export const canSeeSyncTabs = (person: { id?: string; canSeeAll?: boolean } | null | undefined): boolean => person?.canSeeAll === true && isFirstOwner(person)
+export type DriveRole = 'owner' | 'second-owner' | 'member'
+
+export function driveRole(person: { id?: string; canSeeAll?: boolean } | null | undefined): DriveRole | null {
+  if (!person) return null
+  if (person.canSeeAll === true) return isFirstOwner(person) ? 'owner' : 'second-owner'
+  return 'member'
+}
+
+/** Whether the strip Files | Sync | Drive ignore is offered: to every signed-in person (the first owner's tabs and everyone's own). */
+export const canSeeSyncTabs = (person: { id?: string; canSeeAll?: boolean } | null | undefined): boolean => driveRole(person) !== null
+
+/** What a tab draws, by name: the table the tests pin (role x tab x section). */
+export type DriveSection = 'files-browse' | 'sync-now' | 'sync-history' | 'sync-waiting' | 'sync-problems' | 'sync-own-line' | 'sync-settings' | 'sync-settings-line' | 'ignore-note'
+
+/**
+ * Who sees which section of which tab. Everyone sees the files they may see (the CRM decides) and the Sync tab for their own device; the PC's own settings (the drive, the synced folder, the uploads, the copies kept
+ * here, Users files: 'sync-settings', on the Sync tab since slice 2) and the waiting and problems lists of the PC are the FIRST owner's alone, because the agent answers only him for them. A person's Sync tab says in
+ * one line what it shows and in another whose the settings are.
+ */
+export function driveSections(role: DriveRole | null, tab: DriveTabId): readonly DriveSection[] {
+  if (role === null) return []
+  const owner = role === 'owner'
+  switch (tab) {
+    case 'files':
+      return ['files-browse']
+    case 'sync':
+      return owner ? ['sync-now', 'sync-history', 'sync-waiting', 'sync-problems', 'sync-settings'] : ['sync-own-line', 'sync-now', 'sync-history', 'sync-settings-line']
+    case 'ignore':
+      return ['ignore-note']
+  }
+}
 
 /** The tab an address asks for (?tab=sync): that one if it exists, else Files. */
 export const driveTabFromParam = (raw: string | null): DriveTabId => tabFromParam(DRIVE_TAB_IDS, raw) as DriveTabId

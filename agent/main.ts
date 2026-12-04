@@ -453,6 +453,9 @@ export async function startAgent(config: Config, log: Logger = rootLog, extras: 
       },
     },
     crmFilesMountDriver: crmFilesLinux,
+    // F-418: config.json "crmDriveMethod" (hand-edited): the only way to ask for the host program or Windows' own WebDAV mapping instead of the in-app drive.
+    crmFilesDriveMethod: config.crmDriveMethod,
+    crmFilesDriveMethodNote: config.crmDriveMethodNote,
   })
   crmFilesService = agentic?.crmFiles.service ?? null
   // Order o7e6d S1 (Lead's GO): the Update guard, as soon as the Agents section exists, chat host or not (the staff fence record lives there).
@@ -1483,6 +1486,8 @@ if (import.meta.main) {
     logsDir = config.paths.logs
     // SAD_LOG_LEVEL=debug for the detail (links, streams; the app's own screen's logged-only input).
     initLog({ dir: config.paths.logs, level: process.env.SAD_LOG_LEVEL === 'debug' ? 'debug' : undefined })
+    // F-418 (D3): a wrong "crmDriveMethod" does not stop the agent: one plain line naming the key, and the drive card shows it as a notice.
+    if (config.crmDriveMethodNote) rootLog.error(config.crmDriveMethodNote)
     // F-020: which build this is, its updates, and Publish on the hub where Dev is beside it.
     const root = path.resolve(import.meta.dirname, '..')
     const devDir = findDevDir(root)

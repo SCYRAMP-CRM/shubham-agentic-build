@@ -233,6 +233,67 @@ export interface CrmMountStatus {
   saveInto?: boolean
   /** S2: the drive letter in use ("Y:" unless the person chose another); left out where this PC has no drive of ours. */
   driveLetter?: string
+  // ---- F-418 (5 Dec 2026): the OS picks the method, nobody chooses; no silent fallback. ALL FIVE FIELDS BELOW ARE OPTIONAL: an agent older than this one leaves them out, and a page that does not know them keeps working with the fields above.
+  /** How the drive is made on this PC. 'in-app' = Windows (WinFsp inside the app), 'webdav' = Linux (the app's own WebDAV server, mounted by the file manager's gvfs), 'none' = this OS has no drive (a Mac today). Chosen by the OS: there is no picker. ('program' is reported only when the owner asked for the old host program by hand in config.json (CRM_DRIVE_METHOD_SETTINGS); a page that does not know it shows methodName; on Windows 'webdav' is likewise reported for the owner's config.json choice of Windows' own WebDAV mapping.) */
+  method?: CrmMethod
+  /** The method in plain words for the page (CRM_METHOD_NAMES). */
+  methodName?: string
+  /** The name the drive carries in the file manager (its volume label): "Shubham Agentic Build" / "Shubham Agentic Dev" for the real drive, "agent drive" for a test drive. Left out where there is no drive. The page says THIS NAME, not "Y:" (the letter stays a setting: driveLetter). */
+  driveName?: string
+  /** Why the drive is NOT mounted, with the ONE thing that fixes it, or null when all is well (mounted, or simply waiting for the CRM sign-in with nothing to press). Nothing else is ever tried by itself: until the person presses the fix the drive stays off. */
+  problem?: CrmDriveProblem | null
+  /** A calm, non-blocking line (the drive is up or coming up): for example "The app was stopped while the drive was up last time; the drive was started again." Null when there is nothing to say. */
+  notice?: string | null
+}
+
+/** F-418: how the CRM drive is made on a PC. The OS decides. */
+export type CrmMethod = 'in-app' | 'webdav' | 'none' | 'program'
+
+/**
+ * F-418: the ONE fix offered for a problem, and what the page does for each (the routes exist already):
+ *  'install-winfsp'   -> nothing in CRM files: show today's words (CrmMountStatus.installable says whether an installer is known; the PC dependencies panel installs it, with the owner's OK);
+ *  'other-letter'     -> GET mount/letters {current, free[]}, then POST mount/letter {letter};
+ *  'use-in-app-again' -> POST mount/driver {via: 'native'} (clears the crash flag and starts the in-app drive; {via: 'auto'} does the same).
+ */
+export type CrmDriveFix = 'install-winfsp' | 'other-letter' | 'use-in-app-again'
+
+export interface CrmDriveProblem {
+  /** Plain words for the person. */
+  reason: string
+  /** The one button, or null when there is nothing to press (for example: sign in to the CRM first). */
+  fix: CrmDriveFix | null
+}
+
+/**
+ * F-418: the ONE way to ask for a drive method other than the OS's pick: the key "crmDriveMethod" in the agent's config.json (hand-edited, read at the agent's start; it is NOT on /drive and no route sets it).
+ * 'in-app' (also what a missing key means) = the in-app drive; 'program' = the old host program crm-fs.exe (WinFsp underneath); 'windows-webdav' = Windows' own WebDAV mapping of the app's WebDAV server.
+ * Windows only. Neither of the last two is ever used by itself, as a fallback or by a request to POST mount/driver.
+ */
+export const CRM_DRIVE_METHOD_SETTINGS = ['in-app', 'program', 'windows-webdav'] as const
+export type CrmDriveMethodSetting = (typeof CRM_DRIVE_METHOD_SETTINGS)[number]
+
+/**
+ * F-421 (5 Dec 2026): the name the drive carries in the file manager (its volume label). Shubham: "I want to know the source of the drive from the name itself. The drive letters can be anything" and "the agent can
+ * create however many drives he wants to test but it should be labeled agent drive". A test, rig or scratch drive is ALWAYS CRM_AGENT_DRIVE_LABEL; the real app's drive is "Shubham Agentic Build" or "Shubham Agentic Dev"
+ * (agent/crm-files/drive-label.ts). At most CRM_DRIVE_LABEL_MAX characters (WinFsp's volume label is 32 UTF-16 units with the end mark).
+ */
+export const CRM_AGENT_DRIVE_LABEL = 'agent drive'
+export const CRM_DRIVE_BRAND = 'Shubham Agentic'
+export const CRM_DRIVE_LABEL_MAX = 31
+
+/** The method in plain words. */
+export const CRM_METHOD_NAMES: Record<CrmMethod, string> = {
+  'in-app': 'In-app drive (WinFsp, inside the app)',
+  webdav: "WebDAV (the app's own WebDAV server, mounted by this PC's file manager)",
+  none: 'No CRM drive on this PC',
+  program: 'The CRM drive program (set by hand in config.json)',
+}
+
+/** The label of each fix's button. */
+export const CRM_DRIVE_FIX_LABELS: Record<CrmDriveFix, string> = {
+  'install-winfsp': 'Install WinFsp',
+  'other-letter': 'Use another letter',
+  'use-in-app-again': 'Use the in-app drive again',
 }
 
 export type CrmVia = 'native' | 'winfsp' | 'webdav'
@@ -326,7 +387,12 @@ export const CRM_FILES_REASONS = {
   crmBusy: 'The CRM is busy for a moment (it asked for fewer requests). Try again shortly.',
   noFolder: 'That folder does not exist yet: nothing has been saved through the drive.',
   notMounted: 'The drive is not mounted.',
-} as const
+  /** F-418: POST mount/driver asked for another way than the one this PC's system picks. */
+  methodByOs: "The way the drive is made is picked by this PC's system (Windows: the in-app drive) and is not changed from here.",
+  /** F-418: a Mac has no drive yet. */
+  noMacDrive: 'There is no CRM drive for Mac yet. The files can still be browsed here.',
+  /** F-418 (B2, D2): the in-app drive was stopped without a clean end twice within an hour or three times within a day: it is off until the person turns it on again. */
+  inAppOff: 'The in-app drive was stopped without a clean end too often (twice within an hour, or three times within a day), so it is off. Turn it on again when you are ready.',} as const
 
 // ---- od0b1 (U1): uploads in parts, held by the agent ------------------------------------------------------------------
 

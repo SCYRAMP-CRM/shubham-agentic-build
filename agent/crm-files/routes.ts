@@ -10,6 +10,7 @@ import { emptySyncView } from '../../shared/crm-sync.ts'
 import { CrmFilesError, type CrmFilesService } from './service.ts'
 import type { CrmUploads } from './uploads.ts'
 import type { LocalSync } from './local-sync.ts'
+import type { SyncLog } from './sync-log.ts'
 
 // F-126: the CRM files routes for the page, mounted at /agent-api/agentic/crm-files (shared/crm-files.ts says what each one takes and gives).
 // Every route is a "raw" one so the errors carry their `code` and bytes are streamed, never held whole. The guard (x-sad-token, no foreign Origin) is api.ts's, before any of this runs.
@@ -182,13 +183,15 @@ function spoolOf(svc: CrmFilesService): CrmSpool {
 /** Order oc186 (slice 2): a signed-in person who is not the owner gets their own CRM files service (theirs alone; see crm-files/index.ts). */
 export interface CrmFilesStaff {
   serviceFor(caller: Caller, headers: IncomingHttpHeaders): CrmFilesService | null
+  /** F-415 slice 2: the sync log of THIS caller (the person's own; null for no person or an id that is not a person's). Never another person's: the id comes from the caller, not from the request. */
+  logFor(caller: Caller): SyncLog | null
 }
 
 /**
  * Order oc186 (slice 2): what a signed-in person who is not the owner may ask: the CRM's own files, changed with THEIR CRM session (the CRM decides).
  * Everything that is this PC's own (the drive, auto-mount, the waiting copies, the copies kept here, the uploads and their folder, the synced folder) is the owner's.
  */
-const STAFF_NAMES = new Set(['status', 'children', 'search', 'node', 'file', 'versions', 'upload', 'version', 'folder', 'rename', 'move'])
+const STAFF_NAMES = new Set(['status', 'children', 'search', 'node', 'file', 'versions', 'upload', 'version', 'folder', 'rename', 'move', 'sync/log'])
 
 /** F-408: the Users folder's switch and its "Open | Locked" setting, as this PC's agent keeps them (users-space.ts). */
 export interface CrmUsersControl {
@@ -224,6 +227,8 @@ export function crmFilesMount(pcSvc: CrmFilesService, uploads?: CrmUploads, sync
           // A second owner (the owners file, order o2f32) is an administrator but the PC's CRM files run on SHUBHAM'S CRM sign-in: by his id, so a second owner goes the other person's way, on his OWN CRM session.
           if (caller?.person && (caller.person.canSeeAll !== true || caller.person.id !== SBSKRRT_ID)) {
             if (!STAFF_NAMES.has(name)) return send(res, 403, { error: 'This is for the owner of this app.', code: 'admin-only' })
+            // F-415 slice 2: everyone's own Sync tab. The caller's OWN log only (no CRM call, so it answers even when their CRM session has lapsed); the first owner's is the PC's, answered below.
+            if (name === 'sync/log') return send(res, 200, staff?.logFor(caller)?.view() ?? emptySyncView())
             const own = staff?.serviceFor(caller, req.headers) ?? null
             if (!own) return send(res, 401, { error: CRM_FILES_REASONS.signedOut, code: 'crm-signin' satisfies CrmFilesErrorCode })
             svc = own
@@ -341,7 +346,7 @@ export function crmFilesMount(pcSvc: CrmFilesService, uploads?: CrmUploads, sync
             case 'mount/driver': {
               const b = await readJson(req)
               const via = CRM_DRIVER_CHOICES.find(v => v === b.via)
-              if (!via) throw new CrmFilesError(400, 'failed', "via must be 'auto', 'winfsp' or 'webdav'.")
+              if (!via) throw new CrmFilesError(400, 'failed', "via must be 'native' or 'auto' (use the in-app drive again); 'winfsp' and 'webdav' are answered with a refusal, the way is picked by the system.")
               if (!svc.mount.setDriver) throw new CrmFilesError(400, 'unsupported', CRM_FILES_REASONS.unsupported)
               return send(res, 200, await svc.mount.setDriver(via))
             }

@@ -10,13 +10,14 @@ import { createWinMount } from './mount-win.ts'
 import { crmFilesMount, type CrmFilesStaff, type CrmUsersControl } from './routes.ts'
 import { usersFilesSetting, usersFolderFile } from './users-space.ts'
 import { createCrmFiles, downloadViaFile, marketingFolderFile, type CrmClient, type CrmFilesService, type MountDriver } from './service.ts'
-import { CRM_FILES_MAX_UPLOAD } from '../../shared/crm-files.ts'
+import { CRM_FILES_MAX_UPLOAD, type CrmDriveMethodSetting } from '../../shared/crm-files.ts'
+import { driveLabel } from './drive-label.ts'
 import { UPLOAD_SETTINGS_FILE } from './upload-settings.ts'
 import { createCrmUploads, type CrmUploads } from './uploads.ts'
 import { createPinsHost, type PinsHost } from './pins-host.ts'
 import { createLocalSync, type LocalSync } from './local-sync.ts'
 import { createByteCache } from './byte-cache.ts'
-import { createSyncLog } from './sync-log.ts'
+import { createSyncLog, createSyncLogs, type SyncLogs } from './sync-log.ts'
 
 // F-126: the CRM files module of the agent: the tree and its changes (service.ts), the page's routes (routes.ts), and the mount of this PC. On Windows the mount is crm-fs.exe through
 // WinFsp (mount-win.ts); on Linux the Linux agent brings its own driver (a loopback WebDAV that GNOME's gvfs mounts) and passes it in as `mountDriver`; anywhere else it says it is not
@@ -29,6 +30,10 @@ export interface CrmFilesModule {
   /** oe86a: this PC's synced CRM folder (local-sync.ts). */
   sync: LocalSync
   mount: ApiMount
+  /** F-415 slice 2: the sync logs of the people who are not the first owner (one file each in <dir>/crm-sync-log): what they sent through the page on this PC. */
+  syncLogs: SyncLogs
+  /** Order oc186: the per-person CRM files services (and, F-415, their logs). Exposed for the tests of what each person's service holds. */
+  staff: CrmFilesStaff
   /** At the agent's start: brings the Windows drive back if it was on. */
   resume(): Promise<void>
   close(): Promise<void>
@@ -45,6 +50,10 @@ export interface CrmFilesModuleOptions {
    * that signs a fake CRM in must never mount a REAL drive on this PC (the in-app drive would take the letter). A test of the drive itself passes true and a spare letter.
    */
   autoStart?: boolean
+  /** F-418: config.json "crmDriveMethod" (the owner's hand-edited choice of the host program or Windows' WebDAV mapping instead of the in-app drive); left out = the in-app drive. Windows only. */
+  driveMethod?: CrmDriveMethodSetting
+  /** F-418 (D3): the plain line for a "crmDriveMethod" that was not understood and is ignored; the drive card shows it as a notice. */
+  driveMethodNote?: string
   /** Another PC's driver (Linux). Left out on Windows: the WinFsp one is used. */
   mountDriver?: MountDriver & { resume?(): Promise<void>; close?(): Promise<void> }
   log?: { info(m: string): void; warn(m: string): void }
@@ -116,6 +125,10 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
           dir: o.dir,
           signedIn: () => client.session().signedIn,
           service: () => serviceRef,
+          method: o.driveMethod,
+          // F-421: the drive's name in the file manager ("Shubham Agentic Build" / "Shubham Agentic Dev"; "agent drive" in a test run), not "CRM files" and not the letter
+          driveName: driveLabel({ root: o.root }),
+          configNote: o.driveMethodNote,
           bridge: { client, forward: (req, res, sub, search) => o.proxy.handle(req, res, sub, search) },
           log: o.log,
         })
@@ -147,7 +160,10 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
   // Order oc186 (slice 2): a signed-in person who is not the owner reads and changes the CRM files with THEIR OWN CRM session, so the CRM decides what they see.
   // Each person gets a service of their own (its listing caches are theirs alone); the PC's local things (the drive, the spool, the copies kept here, the uploads, the synced folder) stay the owner's.
   const staffs = new Map<string, { cookie: string; service: CrmFilesService }>()
+  // F-415 slice 2: one log PER PERSON (their own file, the same bounds as the PC's log, at most so many files): each person's service holds THEIR log, so a name can only reach the log of the person whose session made the transfer.
+  const personLogs = createSyncLogs({ dir: path.join(o.dir, 'crm-sync-log'), log: o.log })
   const staff: CrmFilesStaff = {
+    logFor: caller => (caller.person ? personLogs.forPerson(caller.person.id) : null),
     serviceFor(caller, headers) {
       const person = caller.person
       const session = person && o.viewerSession ? o.viewerSession(headers) : null
@@ -160,7 +176,7 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
         request: (method, sub, init) => o.proxy.requestAs(login, method, sub, init),
         session: () => ({ signedIn: true, name: login.name, username: login.username }),
       }
-      const made = createCrmFiles({ client, usersFolder, usersFiles: () => usersSetting.get(), log: o.log, maxUpload: () => uploadsRef?.maxSize() ?? CRM_FILES_MAX_UPLOAD, downloadVia: downloadViaFile(o.dir) })
+      const made = createCrmFiles({ client, usersFolder, usersFiles: () => usersSetting.get(), syncLog: personLogs.bound(person.id), log: o.log, maxUpload: () => uploadsRef?.maxSize() ?? CRM_FILES_MAX_UPLOAD, downloadVia: downloadViaFile(o.dir) })
       staffs.delete(key)
       if (staffs.size >= STAFF_SERVICES) staffs.delete(staffs.keys().next().value!)
       staffs.set(key, { cookie: session.cookie, service: made })
@@ -172,6 +188,8 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
     uploads,
     sync,
     mount: crmFilesMount(service, uploads, sync, staff, usersControl, o.auth),
+    syncLogs: personLogs,
+    staff,
     resume: async () => {
       // The uploads that were going on when the agent stopped carry on, side by side with the drive coming back (neither waits for, or stops, the other).
       // They start in a test run too (their folder is the test's own); only the drive keeps S9a's rule of never mounting by itself there.
@@ -197,6 +215,7 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
       await pins.close().catch(() => undefined)
       await service.spool?.close().catch(() => undefined)
       syncLog.close()
+      personLogs.closeAll()
       await driveClosing
       // o4fb7: last, once the drive no longer reads from it: the bytes cache writes its index now (and nothing after).
       bytes?.close()

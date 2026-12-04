@@ -156,8 +156,8 @@ export const byName = (a: string, b: string): number => {
   return x < y ? -1 : x > y ? 1 : 0
 }
 
-/** What the drive says about itself: a label, a size and no free space (it is read-only). */
-export const VOLUME = { label: 'CRM files', total: 1n << 40n, free: 0n, /** S9b: a drive that takes saves says it has room (Explorer refuses a copy to a drive with none); the spool's own cap is the real limit. */ freeWritable: 1n << 39n }
+/** What the drive says about itself: a size and no free space (it is read-only). F-421: its LABEL is not here any more: it is given by whoever mounts it (drive-label.ts), and a mount nobody named is "agent drive". */
+export const VOLUME = { total: 1n << 40n, free: 0n, /** S9b: a drive that takes saves says it has room (Explorer refuses a copy to a drive with none); the spool's own cap is the real limit. */ freeWritable: 1n << 39n }
 
 export interface OpenResult {
   status: number

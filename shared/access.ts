@@ -262,7 +262,7 @@ export const ROUTES: readonly RouteRule[] = [
   r('*', `${A}\\/crm-proxy\\/.*`, ['goals', 'crm']),
   // CRM files: the CRM's own operations, which order oc186's slice 2 (Agent 5) runs on the person's own CRM session. Inert while 'crm-files' is
   // locked; that slice unlocks it. The PC's own parts (the drive, pins, spool, uploads) are listed nowhere, so they stay the owner's.
-  r('GET', `${A}\\/crm-files\\/(status|children|search|node|file|versions)`, ['crm-files']),
+  r('GET', `${A}\\/crm-files\\/(status|children|search|node|file|versions|sync\\/log)`, ['crm-files']),
   r('POST', `${A}\\/crm-files\\/(upload|version|folder|rename|move)`, ['crm-files']),
 ]
 
