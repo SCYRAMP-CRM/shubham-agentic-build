@@ -2,8 +2,10 @@ import { isSideName } from '../dav-crm.ts'
 import { buildRulesByFolder, createMatcher, type DriveignoreFile } from '../driveignore.ts'
 import { baseOf, dirOf, keyOf, plan as syncPlan, REMOVED_DIR, type LocalScan, type Placed, type SyncAction, type SyncNote, type SyncState } from '../local-sync-plan.ts'
 import { ATTR } from './codes.ts'
+import { USERS_ID } from '../users-space.ts'
 import { relKey, timeOf, UNKNOWN_VERSION, winRel, type PlacedItem, type PlaceState } from './plan.ts'
 import type { PlaceholderInfo, ScanEntry } from './protocol.ts'
+import { personOfId, USERS_WORDS } from './users-part.ts'
 
 // F-420 phase 2: the WRITE side's PURE half (nothing here touches the disk, Windows or the CRM). Files made or changed in the cloud folder go up to the CRM by the SAME decisions as "This PC's
 // folder" (local-sync-plan.ts `plan`, reused as it is, not rebuilt): a new file into its folder, a changed one as a new version, a folder made in a project, a file renamed or moved with the same
@@ -253,7 +255,25 @@ export function planUp(i: UpPlanInput): UpPlan {
     removeAfterMs: Number.POSITIVE_INFINITY,
     groupsListed: i.groupsListed,
   })
-  return { actions: p.actions.filter((a): a is UpAction => UP_KINDS.has(a.kind)), waiting: p.waiting, needGroups: p.needGroups, ignored }
+  const folders = new Map<string, Placed>()
+  for (const x of i.placed.values()) if (x.isFolder) folders.set(keyOf('windows', x.rel), x)
+  return { actions: p.actions.filter((a): a is UpAction => UP_KINDS.has(a.kind)), waiting: p.waiting.map(w => usersWhy(w, folders)), needGroups: p.needGroups, ignored }
+}
+
+/**
+ * F-426: plan()'s words for what stays here, said for the Users folder: its top takes nothing (a new thing goes into your own folder), another person's folder is read only (nothing of it is
+ * ever sent). plan() itself is "This PC's folder"'s and is not changed; anything outside Users keeps its words.
+ */
+function usersWhy(w: SyncNote, folders: ReadonlyMap<string, Placed>): SyncNote {
+  if (stateOfNote(w.why) !== 'failed') return w
+  // the nearest folder of the CRM above it (a folder made here inside one is not the CRM's)
+  for (let r = dirOf(w.rel.replace(/\/$/, '')); r; r = dirOf(r)) {
+    const p = folders.get(keyOf('windows', r))
+    if (!p) continue
+    if (p.id === USERS_ID) return { ...w, why: USERS_WORDS.top }
+    return personOfId(p.id) !== null && !p.canMkdir ? { ...w, why: USERS_WORDS.readOnly } : w
+  }
+  return w
 }
 
 /** plan()'s words for what stays here, as a state: being written or edited = it goes up (syncing); its folder not made yet = later by itself (waiting); anything else does not go up (failed). */
@@ -270,7 +290,7 @@ export function moveRefusal(m: { from: string; to: string }, pl: Placed, toParen
   const sameFolder = keyOf('windows', dirOf(from)) === keyOf('windows', dirOf(to))
   const inProject = !!toParent && (toParent.kind === 'project' || toParent.kind === 'group') && toParent.id !== 'proj:none'
   const toProject = toParent ? (toParent.kind === 'project' ? toParent.id : toParent.project) : null
-  if (!sameFolder && (!inProject || !pl.canMove || toProject !== pl.project)) return 'A CRM file moves only inside its own project, to a folder of it: it was put back where the CRM has it.'
+  if (!sameFolder && (!inProject || !pl.canMove || toProject !== pl.project)) return pl.project?.startsWith('usr:') ? USERS_WORDS.moveOut : 'A CRM file moves only inside its own project, to a folder of it: it was put back where the CRM has it.'
   if (baseOf(to) !== baseOf(pl.rel) && !pl.canRename) return 'This CRM file may not be renamed by you: it was put back with its CRM name.'
   return null
 }

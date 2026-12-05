@@ -225,6 +225,39 @@ export interface UsersSpace {
   recheck(): void
   /** What is known of the CRM's personal spaces now: true (it has them), false (not yet), null (not asked / unclear). */
   supported(): boolean | null
+  /** F-426: the whole Users folder at once, for the cloud folder (CRM Files in Explorer's left pane). See UsersTree. */
+  tree(o?: UsersTreeOptions): Promise<UsersTree>
+}
+
+/** F-426: how much one look at the whole Users folder may ask of the CRM (each person's space is two calls: its folders and its files). */
+export interface UsersTreeOptions {
+  /** Another person's space (an administrator sees everybody's, read only) is asked again only when its lists are older than this; the caller's own at every look. */
+  othersMaxAgeMs?: number
+  /** People whose space is asked of the CRM in one look (the caller's own always); the others wait for the next look (`more`). */
+  perLook?: number
+}
+/** F-426: another person's space is listed again at most every 5 minutes (as "This PC's folder" keeps a project's folders: SYNC_GROUPS_MAX_AGE_MS). */
+export const USERS_OTHERS_MAX_AGE_MS = 5 * 60_000
+/** F-426: people's spaces asked in one look (16 calls at most), 4 at once. */
+export const USERS_PER_LOOK = 8
+const USERS_AT_ONCE = 4
+
+/**
+ * F-426: the Users folder as ONE list, for the cloud folder: the "Users" folder, a folder per person the caller may see, and inside each everything of that person's space to ANY depth (not the
+ * read-only "Disabled" view: a hidden item is not placed). The caller's OWN space carries the drive's rights (a new file, a new version, a new folder, a rename, a move inside it, a delete =
+ * DISABLE); ANOTHER person's (an administrator sees everybody's) is READ ONLY here: no right but opening.
+ */
+export interface UsersTree {
+  /** 'on': listed; 'off': no Users folder (switched off, or the CRM has no personal space for this account): what was placed of it goes, as anything the CRM stops listing; 'unknown': the CRM could not be asked now. */
+  state: 'on' | 'off' | 'unknown'
+  /** The nodes (each names its parent); a file with its record (its size and version token are the service's to say). */
+  items: { node: CrmNode; raw?: UserRawFile }[]
+  /** The person folders (usr:<id>) whose folders are ALL in `items` (a folder made on this PC may go up there). */
+  listed: string[]
+  /** People (their ids) whose space could not be read in this look, '*' when not even who the people are: what was placed of them is HELD as it is (never taken as removed). */
+  held: string[]
+  /** People left for the next look (the first fill of a big organisation is spread over several). */
+  more: boolean
 }
 
 export function createUsersSpace(ctx: UsersCtx): UsersSpace {
@@ -367,6 +400,11 @@ export function createUsersSpace(ctx: UsersCtx): UsersSpace {
   }
 
   async function peopleOf(m: Me): Promise<Person[]> {
+    return (await peopleLook(m)).people
+  }
+
+  /** The people the caller may see; `complete` false when an administrator's list of everybody could not be read now (only the caller's own folder is known then). */
+  async function peopleLook(m: Me): Promise<{ people: Person[]; complete: boolean }> {
     const own = ctx.session()
     let list = peopleHit && ctx.now() - peopleHit.at < 60_000 ? peopleHit.list : null
     if (!list) {
@@ -390,7 +428,8 @@ export function createUsersSpace(ctx: UsersCtx): UsersSpace {
     const all = personNames(list ?? [{ id: m.id, fullName: own.name ?? '', username: own.username ?? '' }])
     if (!all.some(p => p.id === m.id)) all.push({ id: m.id, name: folderNameOf(own.name ?? own.username ?? 'Me') })
     // a member sees only their own folder; an administrator every person of the organisation
-    return (m.admin ? all : all.filter(p => p.id === m.id)).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }) || a.id.localeCompare(b.id))
+    const people = (m.admin ? all : all.filter(p => p.id === m.id)).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }) || a.id.localeCompare(b.id))
+    return { people, complete: !m.admin || list !== null }
   }
 
   const may = (m: Me, u: string) => m.admin || u === m.id
@@ -776,7 +815,82 @@ export function createUsersSpace(ctx: UsersCtx): UsersSpace {
     return (await file(id)).node
   }
 
+  /** F-426: the whole Users folder for the cloud folder (UsersTree). Bounded: the caller's own space at every look, another person's when older than `othersMaxAgeMs`, at most `perLook` a look. */
+  async function tree(o: UsersTreeOptions = {}): Promise<UsersTree> {
+    const none = (state: UsersTree['state']): UsersTree => ({ state, items: [], listed: [], held: [], more: false })
+    const m = await ready()
+    // switched off, or the CRM said this account has no personal space: "off"; anything else (not asked yet, the CRM busy or not reached): "unknown", and nothing placed of it is touched
+    if (!m) return none(!ctx.enabled() || on === false ? 'off' : 'unknown')
+    const { people, complete } = await peopleLook(m)
+    const mayUp = await ctx.mayUpload()
+    const maxAge = o.othersMaxAgeMs ?? USERS_OTHERS_MAX_AGE_MS
+    const budget = o.perLook ?? USERS_PER_LOOK
+    const out: UsersTree = { state: 'on', items: [{ node: usersNode() }], listed: [], held: complete ? [] : ['*'], more: false }
+    const ageOf = (u: string) => {
+      const l = lists.get(`e:${u}`)
+      return l ? ctx.now() - l.at : Number.POSITIVE_INFINITY
+    }
+    // the caller's own space first (asked at every look), then the others, the longest unasked first
+    const order = [...people].sort((a, b) => Number(b.id === m.id) - Number(a.id === m.id) || ageOf(b.id) - ageOf(a.id))
+    const got = new Map<string, Lists>()
+    const ask: Person[] = []
+    let others = 0
+    for (const p of order) {
+      const own = p.id === m.id
+      const hit = lists.get(`e:${p.id}`)
+      if (hit && ctx.now() - hit.at < (own ? ctx.ttlMs : maxAge)) got.set(p.id, hit)
+      else if (own || others++ < budget) ask.push(p)
+      // its turn comes at a later look: served as it was listed meanwhile
+      else if (hit) got.set(p.id, hit)
+      else {
+        // never listed yet (the first fill): nothing of it is placed, it comes at the next look
+        out.held.push(p.id)
+        out.more = true
+      }
+    }
+    const gone = new Set<string>()
+    let n = 0
+    await Promise.all(
+      Array.from({ length: Math.min(USERS_AT_ONCE, ask.length) }, async () => {
+        while (n < ask.length) {
+          const p = ask[n++]
+          try {
+            got.set(p.id, await listsOf(p.id, false))
+          } catch (e) {
+            // the CRM does not show this space (any more): nothing of it is placed
+            if ((e as { code?: unknown })?.code === 'notfound') {
+              gone.add(p.id)
+              continue
+            }
+            // not read now: what was listed before is served, and nothing placed of it is taken as removed
+            const was = lists.get(`e:${p.id}`)
+            if (was) got.set(p.id, was)
+            out.held.push(p.id)
+          }
+        }
+      }),
+    )
+    // a list answered "not switched on": the CRM has no personal spaces (yet)
+    if (on !== true) return none(on === false ? 'off' : 'unknown')
+    for (const p of people) {
+      if (gone.has(p.id)) continue
+      const own = p.id === m.id
+      const ro = (node: CrmNode): CrmNode => (own ? node : { ...node, rights: NO })
+      const pid = personId(p.id)
+      out.items.push({ node: ro(personNode(p, mayUp)) })
+      const l = got.get(p.id)
+      if (!l) continue
+      const ids = new Set(l.groups.map(g => g.id))
+      // as the drive shows them: a folder (or file) whose folder is not in the CRM's list sits at the person's top
+      for (const g of l.groups) out.items.push({ node: ro(groupNode(p.id, g, g.parentId && ids.has(g.parentId) ? folderId(p.id, g.parentId) : pid, 0, mayUp)) })
+      for (const f of l.files) out.items.push({ node: ro(fileNode(p.id, f, f.groupId && ids.has(f.groupId) ? folderId(p.id, f.groupId) : pid, mayUp)), raw: f })
+      if (!out.held.includes(p.id)) out.listed.push(pid)
+    }
+    return out
+  }
+
   return {
+    tree,
     owns: id => /^(usr|ugrp|ufile|udis|udgrp):/.test(id),
     async rootEntry() {
       const m = await ready()

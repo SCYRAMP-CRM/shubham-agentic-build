@@ -455,6 +455,7 @@ export function createCloudControl(o: CloudControlOptions): CloudControl {
       offModeText: s.offMode === 'keep-files' ? CRM_CLOUD_REASONS.offKeepFiles : CRM_CLOUD_REASONS.offRemoveCopies,
       countsAt: h?.countsAt ?? null,
       pending: h?.pending ?? [],
+      keeping: h?.keeping ?? [],
       icons: h?.icons ?? null,
       turningOff: turning,
       ...(turning && finishingAfter ? { finishingAfter } : {}),

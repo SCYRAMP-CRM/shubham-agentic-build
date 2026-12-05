@@ -21,6 +21,8 @@ export const CHANGED_IN_CRM = 'It was changed in the CRM since it was put in thi
 /** Free space this PC keeps: a download that would go below it fails (plainly) instead of filling the disk. */
 export const RESERVE_BYTES = 1024 * 1024 * 1024
 const BLOCK = 4096
+/** F-420 keep fix: download failures remembered (the newest). */
+const FAILURES_KEPT = 500
 
 export interface DownloadsOptions {
   service: () => CrmFilesService | null
@@ -46,6 +48,8 @@ export interface Downloads {
   close(): void
   /** Running and waiting now. */
   busy(): number
+  /** F-420 keep fix: why the last download of this CRM file failed (plain words), or null (none, or it came since). */
+  lastFailure(id: string): string | null
 }
 
 const words = (e: unknown) => (e instanceof Error ? e.message : String(e)).split(String.fromCharCode(10))[0].slice(0, 300)
@@ -67,6 +71,14 @@ export function createDownloads(o: DownloadsOptions): Downloads {
   const cancelled = new Set<string>()
   let running = 0
   let closed = false
+  /** F-420 keep fix: the last failure of each CRM file's download (plain words), forgotten once it comes; at most FAILURES_KEPT kept. */
+  const failures = new Map<string, string>()
+  const failed = (id: string, name: string, why: string) => {
+    o.error(name, why)
+    failures.delete(id)
+    failures.set(id, why)
+    if (failures.size > FAILURES_KEPT) failures.delete(failures.keys().next().value as string)
+  }
 
   const fail = (a: FetchAsk, status: number) => o.send({ type: 'fail', conn: a.conn, transfer: a.transfer, offset: a.offset, length: a.length, status })
 
@@ -84,18 +96,19 @@ export function createDownloads(o: DownloadsOptions): Downloads {
     const place = o.placeOf(a.id)
     const name = place?.name ?? a.id
     const svc = o.service()
-    if (!svc || !place || !a.id.startsWith('file:')) {
-      o.error(name, 'It is not a CRM file the app knows (it may have been removed); it cannot be opened.')
+    // F-426: a personal file of the Users folder (ufile:) is read the drive's way too: through Google's Drive API (a Locked one has no public link for the CRM's own download)
+    if (!svc || !place || !/^u?file:/.test(a.id)) {
+      failed(a.id, name, 'It is not a CRM file the app knows (it may have been removed); it cannot be opened.')
       return fail(a, NTSTATUS.UNSUCCESSFUL)
     }
     if (!o.signedIn()) {
-      o.error(name, CRM_CLOUD_REASONS.signedOut)
+      failed(a.id, name, CRM_CLOUD_REASONS.signedOut)
       return fail(a, NTSTATUS.AUTHENTICATION_FAILED)
     }
     const start = Math.floor(a.offset / BLOCK) * BLOCK
     const end = Math.min(a.size, Math.ceil((a.offset + a.length) / BLOCK) * BLOCK)
     if ((await o.freeBytes().catch(() => Number.POSITIVE_INFINITY)) - (end - start) < RESERVE_BYTES) {
-      o.error(name, 'This PC\'s disk is nearly full, so the file was not brought here. Free some space and open it again.')
+      failed(a.id, name, 'This PC\'s disk is nearly full, so the file was not brought here. Free some space and open it again.')
       return fail(a, NTSTATUS.INSUFFICIENT_RESOURCES)
     }
     let pos = start
@@ -121,10 +134,11 @@ export function createDownloads(o: DownloadsOptions): Downloads {
           pos += n
           t?.progress(pos - start)
         }
+        if (pos >= end) failures.delete(a.id)
       })
     } catch (e) {
       if ((e as { changedInCrm?: unknown })?.changedInCrm) o.changed?.()
-      o.error(name, (e as { status?: unknown })?.status !== undefined || (e as { code?: unknown })?.code !== undefined ? words(e) : 'It could not be brought from the CRM. Try again.')
+      failed(a.id, name, (e as { status?: unknown })?.status !== undefined || (e as { code?: unknown })?.code !== undefined ? words(e) : 'It could not be brought from the CRM. Try again.')
       fail({ ...a, offset: pos, length: Math.max(0, end - pos) }, statusOf(e))
     }
   }
@@ -163,5 +177,6 @@ export function createDownloads(o: DownloadsOptions): Downloads {
       for (const a of waiting.splice(0)) fail(a, NTSTATUS.UNSUCCESSFUL)
     },
     busy: () => running + waiting.length,
+    lastFailure: id => failures.get(id) ?? null,
   }
 }

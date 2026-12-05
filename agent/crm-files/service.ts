@@ -33,7 +33,7 @@ import type { ByteCache } from './byte-cache.ts'
 import { driveType } from '../drive/mime.ts'
 import { writeAtomic } from '../config.ts'
 import type { CrmPinMark, CrmUsersFiles } from '../../shared/crm-files.ts'
-import { createUsersSpace, USERS_REFUSALS } from './users-space.ts'
+import { createUsersSpace, USERS_REFUSALS, type UsersTree, type UsersTreeOptions } from './users-space.ts'
 
 // F-126: the CRM's files as a tree, for the page, for the Linux mount (in process) and for the Windows host's bridge. The CRM's own RECORDS decide what is a file and where it is
 // (files, file_groups, file_versions), not the Google Drive folders. The tree is the one the old agentic-claude-manager drive built:
@@ -370,6 +370,12 @@ export interface CrmFilesService {
    */
   syncTree(needGroups?: ReadonlySet<string>): Promise<SyncNode[]>
   /**
+   * F-426: the Users folder for the cloud folder (CRM Files in Explorer's left pane) ONLY, apart from syncTree (which "This PC's folder" reads and which carries no Users: his F-408 decision):
+   * every person folder the caller may see and all of each person's space, each file with its size (the CRM's, or one learned from Google Drive) and its version token. The caller's own space
+   * carries the drive's rights; another person's is read only. Never throws: what could not be asked is said (`state`, `held`: users-space.ts UsersTree). Optional so a test's service is still one.
+   */
+  usersTree?(o?: UsersTreeOptions): Promise<UsersCloudTree>
+  /**
    * o4fb7: a number that changes whenever what the service knows of the tree changes (a new listing of the CRM, or a change made through it). A drive may keep its own
    * lookups (a folder's names) while it is the same, so asking about every file of a folder does not list the folders of its path again each time.
    */
@@ -395,6 +401,8 @@ export interface CrmFilesService {
 
 /** oe86a: a node of the drive for the synced folder: as the drive shows it, and for a file the token that changes when the file changes in the CRM. */
 export type SyncNode = CrmNode & { version?: string }
+/** F-426: the Users folder for the cloud folder (users-space.ts UsersTree, its files with their sizes and version tokens). */
+export type UsersCloudTree = Omit<UsersTree, 'items'> & { nodes: SyncNode[] }
 /** oe86a: how old a project's folder list may be for the synced folder's listing (the drive's own listings keep their 60 s). */
 const SYNC_GROUPS_MAX_AGE_MS = 5 * 60_000
 
@@ -1060,6 +1068,30 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       out.push({ ...fileNode(f, parent, p?.writable ?? false, mayUp), version: versionToken({ fileKey: f.fileKey, modifiedAt: f.updatedAt ?? f.createdAt, size, versions: f.versions }) })
     }
     return out
+  }
+
+  /** F-426: the Users folder for the cloud folder (see the interface). syncTree above is not touched: "This PC's folder" never gets Users. */
+  async function usersTree(opt?: UsersTreeOptions): Promise<UsersCloudTree> {
+    let t: UsersTree
+    try {
+      t = await users.tree(opt)
+    } catch {
+      return { state: 'unknown', nodes: [], listed: [], held: [], more: false }
+    }
+    const nodes: SyncNode[] = []
+    const unsized: RawFile[] = []
+    for (const { node, raw } of t.items) {
+      if (!raw) {
+        nodes.push(node)
+        continue
+      }
+      const size = sizeOf(raw)
+      if (size === null && driveIdOf(raw.fileUrl) !== null) unsized.push(raw)
+      nodes.push({ ...node, ...(size !== null ? { size } : {}), version: versionToken({ fileKey: raw.fileKey, modifiedAt: raw.updatedAt ?? raw.createdAt, size, versions: raw.versions }) })
+    }
+    // a size the CRM has not said is learned from Google Drive in the background (as the main listing's): such a file is placed once it is known
+    if (unsized.length) void learnSizes(unsized, 0).catch(() => undefined)
+    return { state: t.state, nodes, listed: t.listed, held: t.held, more: t.more }
   }
 
   async function childrenOf(id: string): Promise<{ node: CrmNode; children: CrmNode[]; path: { id: string; name: string }[] }> {
@@ -1885,6 +1917,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     },
     pinTree,
     syncTree,
+    usersTree,
     generation: () => gen,
     ignore: spool
       ? {

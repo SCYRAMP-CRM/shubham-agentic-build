@@ -421,7 +421,8 @@ export function createUpRunner(o: { pc: string; now?: () => number; stableMs?: n
           i.state.items[node.id] = { rel: backRel(a.rel), dir: true, version: null, size: 0, settle: true }
           out.crmChanged = true
           next.delete(k(a.rel))
-          out.needGroups.push(`proj:${node.id.split(':')[1] ?? ''}`)
+          // a project's folders are listed again with it (F-426: a personal folder's are always listed whole)
+          if (node.id.startsWith('grp:')) out.needGroups.push(`proj:${node.id.split(':')[1] ?? ''}`)
           o.log?.info('cloud folder: a folder made here is now a folder in the CRM')
           await settle(node.id)
         })

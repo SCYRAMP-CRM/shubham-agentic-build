@@ -86,7 +86,15 @@ export const timeOf = (iso: string | null | undefined, fallback: number) => {
   return Number.isFinite(t) ? t : fallback
 }
 
-export function planPass(i: { placed: Map<string, Placed>; state: PlaceState; onDisk: ReadonlySet<string>; now: number; max?: number }): { plan: PassPlan; next: PlaceState } {
+export function planPass(i: {
+  placed: Map<string, Placed>
+  state: PlaceState
+  onDisk: ReadonlySet<string>
+  now: number
+  max?: number
+  /** F-426: a record of a part of the CRM that could not be listed now (a person's space in Users): held as it is, never counted as gone (nor in the "broken list" check). */
+  hold?: (id: string) => boolean
+}): { plan: PassPlan; next: PlaceState } {
   const max = i.max ?? MAX_PLACED
   const plan: PassPlan = { create: [], move: [], update: [], remove: [], waitingForSize: 0, blocked: [], overLimit: 0, heldRemovals: false, cameBack: [] }
   const next: PlaceState = { v: 1, items: {}, missing: {} }
@@ -190,7 +198,14 @@ export function planPass(i: { placed: Map<string, Placed>; state: PlaceState; on
   // F-420 fixes (F3): what was moved into "Removed in CRM" keeps its record while it is there, and is never "gone" again
   for (const [id, x] of Object.entries(i.state.items)) if (x.removed && !i.placed.has(id) && i.onDisk.has(relKey(x.rel))) next.items[id] = x
   const placedFiles = Object.values(i.state.items).filter(x => !x.dir && !x.removed).length
-  const gone = Object.entries(i.state.items).filter(([id, x]) => !i.placed.has(id) && !x.removed)
+  const unlisted = Object.entries(i.state.items).filter(([id, x]) => !i.placed.has(id) && !x.removed)
+  // F-426: what could not be listed now keeps its record and its count as they were
+  for (const [id, x] of unlisted) {
+    if (!i.hold?.(id)) continue
+    next.items[id] = x
+    if (i.state.missing[id]) next.missing[id] = i.state.missing[id]
+  }
+  const gone = unlisted.filter(([id]) => !i.hold?.(id))
   const goneFiles = gone.filter(([, x]) => !x.dir).length
   const broken = i.placed.size === 0 || [...i.placed.values()].every(p => p.isFolder) || (placedFiles > 0 && goneFiles > placedFiles / 2)
   plan.heldRemovals = broken && gone.length > 0

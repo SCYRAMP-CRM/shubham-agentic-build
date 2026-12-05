@@ -62,10 +62,16 @@ export interface CloudHostOptions {
   /** Tests (F-420 fixes): how long one call into the worker may take (default 60 s), and a stop (default 20 s). */
   callMs?: number
   stopMs?: number
+  /** Tests (F-420 keep fix): how long a kept file that did not come waits before it is tried again (default 1 min, doubling). */
+  keepRetryMs?: number
+  /** Tests (F-420 keep fix 2, K1): how long one download of a kept file or folder may take as a call before it counts as slow (default 10 min). */
+  keepCallMs?: number
 }
 
 /** F-420 phase 2: a file of the write side, as the status lists it. */
 export type CloudPending = NonNullable<CrmCloudStatus['pending']>[number]
+/** F-420 keep fix: a kept file whose bytes are not here (yet). */
+export type CloudKeeping = NonNullable<CrmCloudStatus['keeping']>[number]
 
 /** What host.ts needs of a worker thread (a pretend one in the tests). */
 export interface WorkerLike {
@@ -86,6 +92,7 @@ export interface CloudHostStatus {
   // F-420 phase 2:
   countsAt?: string | null
   pending?: CloudPending[]
+  keeping?: CloudKeeping[]
   icons?: CrmCloudStatus['icons']
 }
 

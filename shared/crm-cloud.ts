@@ -127,6 +127,20 @@ export interface CrmCloudStatus {
   turningOff?: boolean
   /** F-420 fixes 3 (N4, optional, only while turningOff): what is still finishing: a turn-off ('turn-off', words CRM_CLOUD_REASONS.turningOff) or a start that did not answer in time ('start', words CRM_CLOUD_REASONS.startFinishing). */
   finishingAfter?: 'turn-off' | 'start'
+  /** F-420 keep fix (optional): kept files whose bytes are not here yet: on their way, or not brought and why (at most 50). Empty: every kept file is here. */
+  keeping?: CrmCloudKeeping[]
+}
+
+/**
+ * F-420 keep fix: one file kept on this PC (Windows' "Always keep on this device", or the page's "Keep on this PC") whose bytes are not here yet. 'bringing' = on its way (Explorer shows
+ * its sync arrows); 'failed' = it did not come (the reason says why, in plain words, and it is tried again by itself). At most 50 in the status.
+ */
+export interface CrmCloudKeeping {
+  name: string
+  /** Its folder inside the cloud folder ('' = the top). */
+  folder: string
+  state: 'bringing' | 'failed'
+  reason: string | null
 }
 
 /** The name the folder has in Explorer's left pane in a test or a scratch use (Shubham's rule F-421: every scratch drive or folder is named this). */
