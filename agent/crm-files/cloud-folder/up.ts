@@ -223,7 +223,7 @@ export interface UpPlan {
 
 export function planUp(i: UpPlanInput): UpPlan {
   const matcher = createMatcher(buildRulesByFolder(i.ignores, { defaults: true }))
-  const ignored = (rel: string, isDir: boolean) => isSideName(baseOf(rel)) || matcher.isIgnored(rel, isDir)
+  const ignored = (rel: string, isDir: boolean) => (!isDir && isSideName(baseOf(rel))) || matcher.isIgnored(rel, isDir) // F-423: a folder is never a side name
   // F-420 fixes (G17): a CRM file whose name looks like an editor's lock file is the CRM's file, not a lock: it never makes the file beside it look "being edited" for ever
   const crmFiles = new Set([...i.placed.values()].filter(p => !p.isFolder).map(p => keyOf('windows', p.rel)))
   const busy = (rel: string) => {

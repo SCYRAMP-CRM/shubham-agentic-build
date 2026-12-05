@@ -12,6 +12,8 @@
  * would restart the app under its chats), the administrator firewall change, and anything that needs a sudo password typed on that PC.
  */
 
+import { NODE_PROVED } from './node-proved.ts'
+
 export const PC_SETUP_STREAM = 'pc-setup-run-v1'
 export const PC_SETUP_PREFIX = '/pc-setup'
 export const PC_SETUP_PROTOCOL = 1 as const
@@ -39,27 +41,37 @@ export interface RunStep {
 
 /** winget's own answer for "already installed and nothing newer": 0x8A15002B. That is not a failure of a setup step. */
 const WINGET_UP_TO_DATE = -1978335189
-/** `winget install` for one package id, written so nothing waits on a question and "already there" is a success. */
-const winget = (id: string) =>
-  `winget install --id ${id} --exact --silent --accept-package-agreements --accept-source-agreements; if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne ${WINGET_UP_TO_DATE}) { exit $LASTEXITCODE }`
+/** `winget install` for one package id (and, when given, EXACTLY one version of it), written so nothing waits on a question and "already there" is a success. */
+const winget = (id: string, version?: string) =>
+  `winget install --id ${id} --exact${version ? ` --version ${version}` : ''} --silent --accept-package-agreements --accept-source-agreements; if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne ${WINGET_UP_TO_DATE}) { exit $LASTEXITCODE }`
 const NO_SUDO = 'Needs an administrator password typed on that PC (sudo): do it by hand there.'
+
+// F-422 (Shubham, 5 Dec 2026): Node, Git and Claude Code are three Setup steps. Each part is written ONCE here: the three steps and the old combined one are made of the same parts, so what a step runs cannot differ from the others.
+// Node: EXACTLY the version Christopher is proved with (NODE_PROVED, shared/node-proved.ts: the Codex bridge refuses any other), never the newest 24.x. winget's package OpenJS.NodeJS.LTS carries only Node 26 now (5 Dec 2026), so the 24 line is its own package: OpenJS.NodeJS.24.
+const NODE_PART: RunPart = { title: `Node.js ${NODE_PROVED}`, rights: 'admin', windows: winget('OpenJS.NodeJS.24', NODE_PROVED), byHand: NO_SUDO }
+const GIT_PART: RunPart = { title: 'Git', rights: 'admin', windows: winget('Git.Git'), byHand: NO_SUDO }
+const CLAUDE_CODE_PART: RunPart = { title: 'Claude Code', rights: 'none', windows: 'irm https://claude.ai/install.ps1 | iex', linux: 'curl -fsSL https://claude.ai/install.sh | bash' }
 
 /** The ONE list. Order matters: a step's parts run one after the other and stop at the first that fails. */
 export const RUN_STEPS: readonly RunStep[] = Object.freeze([
+  // The old combined step, KEPT ("keep the old way"): a page or a Server that is not updated yet still asks for it by this id. The Setup page has the three steps below instead (src/setup/steps.tsx).
   {
     id: 'node-git-claude',
     title: 'Install Node, Git and Claude',
-    parts: [
-      { title: 'Node.js (LTS)', rights: 'admin', windows: winget('OpenJS.NodeJS.LTS'), byHand: NO_SUDO },
-      { title: 'Git', rights: 'admin', windows: winget('Git.Git'), byHand: NO_SUDO },
-      { title: 'Claude Code', rights: 'none', windows: 'irm https://claude.ai/install.ps1 | iex', linux: 'curl -fsSL https://claude.ai/install.sh | bash' },
-    ],
+    parts: [NODE_PART, GIT_PART, CLAUDE_CODE_PART],
   },
   { id: 'chrome', title: 'Install Google Chrome', parts: [{ title: 'Google Chrome', rights: 'admin', windows: winget('Google.Chrome'), byHand: NO_SUDO }] },
   { id: 'github-cli', title: 'Install GitHub CLI', parts: [{ title: 'GitHub CLI', rights: 'admin', windows: winget('GitHub.cli'), byHand: NO_SUDO }] },
   { id: 'aws-cli', title: 'Install the AWS CLI', parts: [{ title: 'AWS CLI', rights: 'admin', windows: winget('Amazon.AWSCLI'), byHand: NO_SUDO }] },
   { id: 'tailscale', title: 'Install Tailscale', parts: [{ title: 'Tailscale', rights: 'admin', windows: winget('Tailscale.Tailscale'), byHand: NO_SUDO }] },
+  // F-422: the three Setup steps (ids as in src/setup/steps.tsx; 'claude-code', not 'claude': that is the later CRM sign-in step).
+  { id: 'node', title: 'Install Node.js', parts: [NODE_PART] },
+  { id: 'git', title: 'Install Git', parts: [GIT_PART] },
+  { id: 'claude-code', title: 'Install Claude Code', parts: [CLAUDE_CODE_PART] },
 ] satisfies readonly RunStep[])
+
+/** Runnable ids that are not Setup steps any more: they stay only so that a page or Server that is not updated yet is still understood (a test names them, so a stray id cannot hide here). */
+export const LEGACY_RUN_STEPS: readonly string[] = Object.freeze(['node-git-claude'])
 
 /** Setup steps that are never run from here, and the one plain reason shown instead of a button. */
 export const NOT_RUNNABLE: Readonly<Record<string, string>> = Object.freeze({

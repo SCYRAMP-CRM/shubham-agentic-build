@@ -3491,7 +3491,7 @@ Resources (a phone's tab says "Deps"). READ ONLY: no install button; an install 
 
 Shubham: "make those steps executable ... if I click Run/Execute, then on that machine it should automatically start". A Run button on the Setup steps that need no person.
 
-- **The fixed list** (`RUN_STEPS` in shared/pc-setup-run.ts) is the ONLY thing that ever runs: node-git-claude, chrome, github-cli, aws-cli, tailscale (Windows, winget; Claude Code also on Linux). A request carries a step id and a
+- **The fixed list** (`RUN_STEPS` in shared/pc-setup-run.ts) is the ONLY thing that ever runs: node, git, claude-code (F-422, 5 Dec 2026: Node, Git and Claude Code are three Setup steps; the old combined node-git-claude stays in the table, named in `LEGACY_RUN_STEPS`, for a page or Server that is not updated yet, and is made of the same three parts), chrome, github-cli, aws-cli, tailscale (Windows, winget; Claude Code also on Linux). A request carries a step id and a
   confirmation token, never a command: the PC that runs a step looks the id up in ITS OWN copy of the table. Every sign-in, the app's own install, the firewall change and anything that
   needs a sudo password stay by hand (`NOT_RUNNABLE` gives the one plain reason shown instead of a button). There is no Start button: the app that shows the page is already started.
 - **Where it runs**: on the PC whose agent gets the order. This PC: `/agent-api/pc-setup/pcs/<its id>/...`. Another PC: the Server forwards over the link on a `pc-setup-run-v1` stream

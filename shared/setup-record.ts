@@ -3,6 +3,8 @@
 // SHOWS ONLY: nothing here is run by the app; a person copies a command and runs it on that PC. THIS FILE IS COMPILED INTO THE MAIN BUNDLE, so it is not behind the sign-in: no secret, no address, port, PC nickname, account name, firewall or product detail of this office, no weak spot of this app (a test holds that). The full entries stay in the team's own record.
 // The headline of each row is the record's own summary table, scrubbed; the full entries (symptom, cause, check, fix) stay in the record.
 
+import { NODE_PROVED } from './node-proved.ts'
+
 export type SetupOs = 'windows' | 'linux' | 'both'
 /** Who can type it: none = the person's own account; admin = an administrator PowerShell (he approves UAC); sudo = he types his own password; person = only he can do it (a sign-in, a password, a click at that PC). */
 export type SetupRights = 'none' | 'admin' | 'sudo' | 'person'
@@ -97,7 +99,7 @@ export const SETUP_PROBLEMS: readonly SetupProblem[] = [
 ]
 
 export const SETUP_COMMANDS: readonly SetupCommand[] = [
-  { id: "win-node", os: "windows", label: "Node.js", command: "winget install --id OpenJS.NodeJS.LTS -e", rights: "admin", for: ["B-01", "W-22"], note: "Part of the first install. npm comes with it." },
+  { id: "win-node", os: "windows", label: `Node.js ${NODE_PROVED}`, command: `winget install --id OpenJS.NodeJS.24 -e --version ${NODE_PROVED}`, rights: "admin", for: ["B-01", "W-22"], note: "Part of the first install. npm comes with it." },
   { id: "win-git", os: "windows", label: "Git", command: "winget install --id Git.Git -e", rights: "admin", for: ["B-01", "W-22"] },
   { id: "win-chrome", os: "windows", label: "Google Chrome", command: "winget install --id Google.Chrome -e", rights: "admin", for: ["W-22"] },
   { id: "win-claude", os: "windows", label: "Claude Code", command: "irm https://claude.ai/install.ps1 | iex", rights: "none", for: ["W-22"] },
@@ -109,7 +111,7 @@ export const SETUP_COMMANDS: readonly SetupCommand[] = [
   { id: "win-codex", os: "windows", label: "Codex CLI", command: "npm install -g @openai/codex@<version>", rights: "none", for: ["W-11"], note: "Then sign in with the device code: codex login (a person step)." },
   { id: "win-tailscale", os: "windows", label: "Tailscale", command: "winget install --id Tailscale.Tailscale -e", rights: "admin", for: ["W-12"], note: "Signing in is a person step: from the tray app, or tailscale up." },
   { id: "win-standby", os: "windows", label: "Keep a laptop from going into Modern Standby on battery (optional)", command: "powercfg /change standby-timeout-dc 0", rights: "admin", for: ["W-14"], note: "Or keep it on its charger." },
-  { id: "lin-node", os: "linux", label: "Node.js (no sudo: into ~/.local/node, checksum checked)", command: "cd /tmp && V=24.22.1 && curl -fsSLO https://nodejs.org/dist/v$V/node-v$V-linux-x64.tar.xz && curl -fsSL https://nodejs.org/dist/v$V/SHASUMS256.txt | grep \" node-v$V-linux-x64.tar.xz$\" | sha256sum -c - && mkdir -p ~/.local/node && tar -xJf node-v$V-linux-x64.tar.xz -C ~/.local/node --strip-components=1", rights: "none", for: ["B-01", "L-02"], note: "Then put ~/.local/node/bin on the PATH. The build repo is private: the GitHub sign-in is a person step." },
+  { id: "lin-node", os: "linux", label: "Node.js (no sudo: into ~/.local/node, checksum checked)", command: "cd /tmp && V=" + NODE_PROVED + " && curl -fsSLO https://nodejs.org/dist/v$V/node-v$V-linux-x64.tar.xz && curl -fsSL https://nodejs.org/dist/v$V/SHASUMS256.txt | grep \" node-v$V-linux-x64.tar.xz$\" | sha256sum -c - && mkdir -p ~/.local/node && tar -xJf node-v$V-linux-x64.tar.xz -C ~/.local/node --strip-components=1", rights: "none", for: ["B-01", "L-02"], note: "Then put ~/.local/node/bin on the PATH. The build repo is private: the GitHub sign-in is a person step." },
   { id: "lin-install", os: "linux", label: "The app as a user service (in the build folder)", command: "cd <build folder> && bash install.sh", rights: "none", for: ["L-01", "L-03"], note: "Always \"bash <script>\": a build published from Windows loses the executable bit." },
   { id: "lin-linger", os: "linux", label: "Keep the user service running when nobody is logged in", command: "sudo loginctl enable-linger $USER", rights: "sudo", for: ["L-13"] },
   { id: "lin-update", os: "linux", label: "Bring the PC to the current build (in the build folder)", command: "bash update.sh", rights: "none", for: ["L-05"] },

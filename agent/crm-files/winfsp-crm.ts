@@ -5,7 +5,9 @@ import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import type { CrmNode, CrmSpoolEntry } from '../../shared/crm-files.ts'
 import { driveType } from '../drive/mime.ts'
-import { isSideName, legalWindowsName, namesOf } from './dav-crm.ts'
+import { defaultTimer, isProgramTempName, isSideName, legalWindowsName, namesOf, PROVISIONAL_MS } from './dav-crm.ts'
+import { whatOf, type DriveTrace } from './drive-trace.ts'
+import { createFailureLog, readStatusOf, type FailContext, type FailedOp } from './read-failures.ts'
 import { badName, CrmFilesError, type CrmFilesService } from './service.ts'
 import type { AsyncFsHandler, AsyncFsWrites } from './winfsp-bridge.ts'
 import { byName, FsStatusError, NT, WRITE_PART, type FsEntry } from './winfsp-ops.ts'
@@ -98,6 +100,13 @@ export interface CrmFsOptions {
   /** o4fb7: how long a folder's names are kept while the service's view of the tree is the same (ms, default 4000; 0 = never kept). */
   listMs?: number
   log?: { info(m: string): void; warn(m: string): void }
+  /** F-423: the trace of the changes programs ask the drive to make (drive-trace.ts): left out = off. */
+  trace?: DriveTrace
+  /** Tests and the scratch rig only: the trace also says the names. */
+  traceNames?: boolean
+  /** F-423: the timer and the length (ms, default PROVISIONAL_MS) of a provisional file's grace period: tests give a fake. */
+  timer?: (fn: () => void, ms: number) => () => void
+  provisionalMs?: number
 }
 
 /** One file being written through the drive. */
@@ -119,6 +128,8 @@ interface Session {
   /** The staging file holds the file's whole content (otherwise it still has to be copied from where the file is). */
   loaded: boolean
   loading: Promise<void> | null
+  /** F-423: cancels the grace timer of a provisional file (a new file with an 8-hex extension-less name: isProgramTempName). */
+  cancelProvisional?: () => void
   dirty: boolean
   handles: number
   /** Made in this session (never saved before, nothing of it in the CRM or the spool). */
@@ -282,6 +293,8 @@ export function createCrmFsHandler(service: () => CrmFilesService | null, opt: C
   }
 
   async function dropSession(s: Session): Promise<void> {
+    s.cancelProvisional?.()
+    s.cancelProvisional = undefined
     sessions.delete(s.sid)
     await s.fh?.close().catch(() => undefined)
     s.fh = null
@@ -318,8 +331,35 @@ export function createCrmFsHandler(service: () => CrmFilesService | null, opt: C
     return s
   }
 
+  // F-423: a NEW file with an 8-hex extension-less name (isProgramTempName) is PROVISIONAL: Excel's temp file, or a real file called cafe0123 or 12345678. It stays on this PC while its program may rename or delete
+  // it; renamed to a document name or over an original it is a new file or a new VERSION as always, deleted it is dropped, and if nobody does either within the grace period after its last handle closed (or the
+  // drive stops) it is saved as a normal file: such a file is never lost. Residual risk, said once: the agent being killed inside that grace period leaves it in the staging folder (kept and reported at the
+  // next start, like any save that was never finished), and an Excel temp still lying about when the drive stops is saved as a file with that name.
+  const timer = opt.timer ?? defaultTimer
+  const graceMs = opt.provisionalMs ?? PROVISIONAL_MS
+  const isProvisional = (s: Session) => !s.node && s.fresh && !isSideName(s.name) && isProgramTempName(s.name)
+  function holdProvisional(s: Session) {
+    s.cancelProvisional?.()
+    s.cancelProvisional = timer(() => {
+      s.cancelProvisional = undefined
+      void settleProvisional(s)
+    }, graceMs)
+  }
+  async function settleProvisional(s: Session): Promise<void> {
+    // still unrenamed, undeleted and held by nobody, with bytes: it is a real file after all
+    if (!sessions.has(s.sid) || s.handles > 0 || !isProvisional(s) || !s.dirty) return
+    try {
+      await commit(s)
+      opt.log?.info('crm drive: a new file with an 8-character hex name that nobody renamed or deleted was saved as a normal file')
+    } catch (e) {
+      opt.log?.warn(`crm drive: a file with an 8-character hex name could not be saved yet: ${e instanceof Error ? e.message.slice(0, 120) : 'failed'}`)
+    }
+  }
+
   /** The last handle closed with bytes written: the staging file is moved into the spool (and that is the acknowledgement). */
   async function commit(s: Session): Promise<void> {
+    s.cancelProvisional?.()
+    s.cancelProvisional = undefined
     await s.fh?.sync().catch(() => undefined)
     await s.fh?.close().catch(() => undefined)
     s.fh = null
@@ -371,6 +411,8 @@ export function createCrmFsHandler(service: () => CrmFilesService | null, opt: C
         if (l.kind === 'session') {
           const s = l.session
           s.handles++
+          s.cancelProvisional?.()
+          s.cancelProvisional = undefined
           if (truncate) {
             await s.fh?.truncate(0)
             s.size = 0
@@ -444,6 +486,11 @@ export function createCrmFsHandler(service: () => CrmFilesService | null, opt: C
           return
         }
         if (isSideName(s.name) && !s.node) return // a program's own little file: stays on this PC, listed, until the drive ends
+        if (isProvisional(s)) {
+          // F-423: an 8-hex extension-less new file waits for its program to rename or delete it (see above); one with nothing in it stays as any empty new file does
+          if (s.dirty) holdProvisional(s)
+          return
+        }
         if (s.dirty) {
           await commit(s)
           return
@@ -460,13 +507,13 @@ export function createCrmFsHandler(service: () => CrmFilesService | null, opt: C
         const l = await lookup(p)
         // F-408: and an item of a personal space (the Users folder), where a delete DISABLES it (hidden and kept; nothing is removed).
         if (l?.kind === 'node' && l.node.rights.remove === true && !!svc().remove) return true
-        return l?.kind === 'session' && isSideName(l.name) && l.session.handles === 0
+        return l?.kind === 'session' && (isSideName(l.name) || isProvisional(l.session)) && l.session.handles === 0
       }),
 
     remove: p =>
       guarded(async () => {
         const l = await lookup(p)
-        if (l?.kind === 'session' && isSideName(l.name) && l.session.handles === 0) await dropSession(l.session)
+        if (l?.kind === 'session' && (isSideName(l.name) || isProvisional(l.session)) && l.session.handles === 0) await dropSession(l.session)
         // F-408: a personal item is disabled, never removed (service.remove).
         else if (l?.kind === 'node' && l.node.rights.remove === true) await svc().remove?.(l.node.id)
       }),
@@ -482,7 +529,11 @@ export function createCrmFsHandler(service: () => CrmFilesService | null, opt: C
         if (destParent.kind === 'root' || destParent.kind === 'category') throw nt(NT.ACCESS_DENIED)
         const destName = b.name
         const destIsDoc = b.kind === 'node' && !b.node.isFolder
-        if (isSideName(destName) && a.kind !== 'session') throw nt(NT.ACCESS_DENIED)
+        // a CRM FILE (or a save kept in the spool) is never renamed to a side name or an 8-hex extension-less name (Excel's second step: the CRM must not be touched); a FOLDER may be renamed to any name
+        const aFolder = a.kind === 'node' && a.node.isFolder
+        // E2: an EXISTING file with an 8-hex name may be moved to another folder under that same name (its rename to ANOTHER 8-hex name is Excel's second step and stays refused)
+        const sameTempName = a.kind === 'node' && isProgramTempName(destName) && same(destName, a.name)
+        if (a.kind !== 'session' && !aFolder && (isSideName(destName) || (isProgramTempName(destName) && !sameTempName))) throw nt(NT.ACCESS_DENIED)
 
         if (a.kind === 'session') {
           const s = a.session
@@ -490,6 +541,13 @@ export function createCrmFsHandler(service: () => CrmFilesService | null, opt: C
             if (!destParent.rights.upload) throw nt(NT.ACCESS_DENIED)
             s.parent = destParent
             s.name = destName
+            s.cancelProvisional?.()
+            s.cancelProvisional = undefined
+            // F-423: an 8-hex name given to a new file keeps it provisional (a temp renamed to another temp)
+            if (isProvisional(s)) {
+              if (s.dirty && s.handles === 0) holdProvisional(s)
+              return
+            }
             // A temporary file given its real name: saved now if it has bytes and no one holds it open.
             if (s.dirty && s.handles === 0 && !isSideName(destName)) await commit(s)
             return
@@ -537,9 +595,133 @@ export function createCrmFsHandler(service: () => CrmFilesService | null, opt: C
   }
 
   // Every change goes through this: with the setting off nothing is written, opened to be written, made, renamed or deleted.
+  /** F-423: what a change call is about, in the trace's classes ("doc .xlsx", "side .tmp", "8hex (none)"): never a name unless the scratch rig asked for names. */
+  const aboutCall = (name: string, args: unknown[], result?: unknown): string => {
+    const p = (i: number) => (typeof args[i] === 'string' ? whatOf(args[i] as string, opt.traceNames) : '?')
+    // T4: the small integer id of the handle (the drive's session), so a create or an open can be paired with its release when a program holds several handles at once; never a name
+    const sidArg = typeof args[0] === 'number' ? args[0] : undefined
+    const sidOut = (result as { sid?: unknown } | null | undefined)?.sid
+    const sid = name === 'release' || name === 'canDelete' ? sidArg : typeof sidOut === 'number' ? sidOut : undefined
+    const at = sid === undefined ? '' : ` (sid ${sid})`
+    switch (name) {
+      case 'create':
+        return `${p(0)}${args[1] === true ? ' (folder)' : ''}${at}`
+      case 'open':
+        return `${p(0)}${args[1] === true ? ' (truncate)' : ''}${at}`
+      case 'rename':
+        return `${p(0)} to ${p(1)}${args[2] === true ? ' (replace)' : ''}`
+      case 'canDelete':
+        return `${p(1)}${at}`
+      case 'remove':
+        return p(0)
+      case 'release':
+        return `${args[1] === true ? 'handle closed (delete on close)' : 'handle closed'}${at}`
+      default:
+        return ''
+    }
+  }
+  const TRACED = new Set(['create', 'open', 'rename', 'canDelete', 'remove', 'release'])
   const writes = Object.fromEntries(
-    Object.entries(rawWrites).map(([name, fn]) => [name, (...args: unknown[]) => (opt.allowWrites?.() === false ? Promise.reject(nt(NT.MEDIA_WRITE_PROTECTED)) : (fn as (...a: unknown[]) => Promise<unknown>)(...args))]),
+    Object.entries(rawWrites).map(([name, fn]) => [
+      name,
+      (...args: unknown[]) => {
+        const t0 = Date.now()
+        const run = opt.allowWrites?.() === false ? Promise.reject(nt(NT.MEDIA_WRITE_PROTECTED)) : (fn as (...a: unknown[]) => Promise<unknown>)(...args)
+        const trace = opt.trace
+        if (!trace || !TRACED.has(name)) return run
+        // T1: a trace line that cannot be made or written never changes what the program is told: the answer (or the refusal) of the call itself goes on as it was
+        const note = (about: () => string, answered: number | null) => {
+          try {
+            trace.note(name, about(), answered, Date.now() - t0)
+          } catch {
+            // only a trace
+          }
+        }
+        return run.then(
+          r => {
+            // canDelete answers yes or no: a "no" is the drive refusing the delete, and the line says so
+            note(() => aboutCall(name, args, r) + (name === 'canDelete' && r === false ? ' (refused)' : ''), null)
+            return r
+          },
+          e => {
+            note(() => aboutCall(name, args), e instanceof FsStatusError ? e.nt : NT.IO_DEVICE_ERROR)
+            throw e
+          },
+        )
+      },
+    ]),
   ) as unknown as AsyncFsWrites
+
+
+  /** The question asked about a path, for the failure log: the name (only its extension is written), what is known of it so far. */
+  const ctxOf = (path: string): FailContext => ({ name: path.split('\\').pop() ?? '', size: null, where: 'lookup' })
+  const failures = createFailureLog(opt.log)
+  /**
+   * F-423: a question that failed is written to the log once a minute per file (read-failures.ts), and a read that failed for a reason we know is answered with the status that says it (a file
+   * Google would not give: FILE_IS_OFFLINE; one the CRM does not allow: ACCESS_DENIED) instead of the vague network error every failed read used to become. Returns what to throw.
+   */
+  function failed(op: FailedOp, path: string, e: unknown, ctx: FailContext): unknown {
+    if ((e as { notFound?: boolean } | null)?.notFound === true) return e
+    const status = e instanceof FsStatusError ? e.nt : op === 'read' ? (readStatusOf(e) ?? NT.UNEXPECTED_NETWORK_ERROR) : NT.UNEXPECTED_NETWORK_ERROR
+    failures.note(op, path, status, e, ctx)
+    // the error itself goes on (its words and code stay what they were); it only gains the status the bridge sends to WinFsp
+    const known = op === 'read' && e instanceof CrmFilesError ? readStatusOf(e) : null
+    if (known !== null) (e as CrmFilesError).nt = known
+    return e
+  }
+
+  /** What read() does: the bytes of a file from where they are (a file being written, a save waiting to go up, the CRM through the service). */
+  async function readOf(path: string, offset: number, length: number, ctx: FailContext): Promise<Uint8Array> {
+    const l = await lookup(path)
+    if (!l || l.kind === 'none' || (l.kind === 'node' && l.node.isFolder)) throw notFound()
+    if (l.kind === 'session') {
+      ctx.where = 'staging'
+      const s = l.session
+      if (offset >= s.size || length <= 0) return new Uint8Array(0)
+      return readLocal(s.staging, offset, Math.min(length, s.size - offset))
+    }
+    if (l.kind === 'kept') {
+      ctx.where = 'spool'
+      const f = svc().spool?.fileOf(l.entry.id)
+      if (!f) throw notFound()
+      if (offset >= f.size || length <= 0) return new Uint8Array(0)
+      return readLocal(f.path, offset, Math.min(length, f.size - offset))
+    }
+    const node = l.node
+    ctx.size = node.size ?? null
+    ctx.where = 'service'
+    // A change being written (its bytes are in the staging file), or a save waiting to go up (its bytes are in the spool): those are the newer ones.
+    const s = sessionOfNode(node.id)
+    if (s && s.dirty && s.loaded) {
+      if (offset >= s.size || length <= 0) return new Uint8Array(0)
+      return readLocal(s.staging, offset, Math.min(length, s.size - offset))
+    }
+    const k = keptVersion(node.id)
+    if (k) {
+      const f = svc().spool?.fileOf(k.id)
+      if (f) {
+        if (offset >= f.size || length <= 0) return new Uint8Array(0)
+        return readLocal(f.path, offset, Math.min(length, f.size - offset))
+      }
+    }
+    const size = node.size ?? 0
+    if (offset >= size || length <= 0) return new Uint8Array(0)
+    const end = Math.min(size, offset + length)
+    const out = Buffer.alloc(end - offset)
+    let at = offset
+    while (at < end) {
+      const i = Math.floor(at / BLOCK)
+      // in order: the next block is on its way before it is asked for
+      if ((i + 1) * BLOCK < size && blocks.has(keyOf(node, i - 1))) void block(node, i + 1).catch(() => undefined)
+      const b = await block(node, i)
+      const from = at - i * BLOCK
+      const take = Math.min(b.length - from, end - at)
+      if (take <= 0) throw new Error('the CRM sent less than it said')
+      b.copy(out, at - offset, from, from + take)
+      at += take
+    }
+    return out
+  }
 
   return {
     heldBlocks: () => blocks.size,
@@ -548,73 +730,49 @@ export function createCrmFsHandler(service: () => CrmFilesService | null, opt: C
 
     async close() {
       // The side files (a program's lock and temporary files) were only ever kept on this PC: they go with the drive. A save that was never moved into the spool is left where it is.
+      // F-423 (E1): a provisional file (8-hex name) is a real file if nobody renamed or deleted it: it is saved FIRST, so that nothing that follows can come between it and the CRM (an empty one is let go)
+      for (const s of [...sessions.values()]) {
+        if (s.handles === 0 && isProvisional(s)) {
+          if (s.dirty) await settleProvisional(s)
+          else await dropSession(s)
+        }
+      }
       for (const s of [...sessions.values()]) if (isSideName(s.name) && !s.node && s.handles === 0) await dropSession(s)
     },
 
     async stat(path) {
-      const l = await lookup(path)
-      return l && l.kind !== 'none' ? entryFor(l) : null
+      const ctx = ctxOf(path)
+      try {
+        const l = await lookup(path)
+        return l && l.kind !== 'none' ? entryFor(l) : null
+      } catch (e) {
+        throw failed('stat', path, e, ctx)
+      }
     },
 
     async list(path, marker) {
-      const l = await lookup(path)
-      if (!l || l.kind !== 'node' || !l.node.isFolder) throw notFound()
-      const kids = await kidsOf(l.node.id)
-      const have = new Set(kids.map(([n]) => n.toLowerCase()))
-      const extra: FsEntry[] = []
-      for (const e of keptIn(l.node.id)) if (!have.has(e.name.toLowerCase())) extra.push(entryFor({ kind: 'kept', entry: e, name: e.name, parent: l.node }))
-      for (const s of sessionsIn(l.node.id)) if (!have.has(s.name.toLowerCase()) && !extra.some(x => same(x.name, s.name))) extra.push(entryFor({ kind: 'session', session: s, name: s.name, parent: l.node }))
-      const all = [...kids.map(([n, node]) => entryFor({ kind: 'node', node, name: n, parent: l.node })), ...extra].sort((x, y) => byName(x.name, y.name))
-      const after = marker === null ? all : all.filter(e => byName(e.name, marker) > 0)
-      return { entries: after, more: false }
+      const ctx = ctxOf(path)
+      try {
+        const l = await lookup(path)
+        if (!l || l.kind !== 'node' || !l.node.isFolder) throw notFound()
+        const kids = await kidsOf(l.node.id)
+        const have = new Set(kids.map(([n]) => n.toLowerCase()))
+        const extra: FsEntry[] = []
+        for (const e of keptIn(l.node.id)) if (!have.has(e.name.toLowerCase())) extra.push(entryFor({ kind: 'kept', entry: e, name: e.name, parent: l.node }))
+        for (const s of sessionsIn(l.node.id)) if (!have.has(s.name.toLowerCase()) && !extra.some(x => same(x.name, s.name))) extra.push(entryFor({ kind: 'session', session: s, name: s.name, parent: l.node }))
+        const all = [...kids.map(([n, node]) => entryFor({ kind: 'node', node, name: n, parent: l.node })), ...extra].sort((x, y) => byName(x.name, y.name))
+        const after = marker === null ? all : all.filter(e => byName(e.name, marker) > 0)
+        return { entries: after, more: false }
+      } catch (e) {
+        throw failed('list', path, e, ctx)
+      }
     },
 
     async read(path, offset, length) {
-      const l = await lookup(path)
-      if (!l || l.kind === 'none' || (l.kind === 'node' && l.node.isFolder)) throw notFound()
-      if (l.kind === 'session') {
-        const s = l.session
-        if (offset >= s.size || length <= 0) return new Uint8Array(0)
-        return readLocal(s.staging, offset, Math.min(length, s.size - offset))
-      }
-      if (l.kind === 'kept') {
-        const f = svc().spool?.fileOf(l.entry.id)
-        if (!f) throw notFound()
-        if (offset >= f.size || length <= 0) return new Uint8Array(0)
-        return readLocal(f.path, offset, Math.min(length, f.size - offset))
-      }
-      const node = l.node
-      // A change being written (its bytes are in the staging file), or a save waiting to go up (its bytes are in the spool): those are the newer ones.
-      const s = sessionOfNode(node.id)
-      if (s && s.dirty && s.loaded) {
-        if (offset >= s.size || length <= 0) return new Uint8Array(0)
-        return readLocal(s.staging, offset, Math.min(length, s.size - offset))
-      }
-      const k = keptVersion(node.id)
-      if (k) {
-        const f = svc().spool?.fileOf(k.id)
-        if (f) {
-          if (offset >= f.size || length <= 0) return new Uint8Array(0)
-          return readLocal(f.path, offset, Math.min(length, f.size - offset))
-        }
-      }
-      const size = node.size ?? 0
-      if (offset >= size || length <= 0) return new Uint8Array(0)
-      const end = Math.min(size, offset + length)
-      const out = Buffer.alloc(end - offset)
-      let at = offset
-      while (at < end) {
-        const i = Math.floor(at / BLOCK)
-        // in order: the next block is on its way before it is asked for
-        if ((i + 1) * BLOCK < size && blocks.has(keyOf(node, i - 1))) void block(node, i + 1).catch(() => undefined)
-        const b = await block(node, i)
-        const from = at - i * BLOCK
-        const take = Math.min(b.length - from, end - at)
-        if (take <= 0) throw new Error('the CRM sent less than it said')
-        b.copy(out, at - offset, from, from + take)
-        at += take
-      }
-      return out
+      const ctx = ctxOf(path)
+      return readOf(path, offset, length, ctx).catch(e => {
+        throw failed('read', path, e, ctx)
+      })
     },
   }
 }

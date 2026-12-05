@@ -115,11 +115,13 @@ export function createWinDav(o: WinDavOptions) {
 
   const davHeaders = { DAV: '1, 2', 'MS-Author-Via': 'DAV', Allow: 'OPTIONS, GET, HEAD, PUT, MKCOL, MOVE, COPY, PROPFIND, PROPPATCH, LOCK, UNLOCK' }
 
+  /** The DAV handler of the running server, for its stop hook. */
+  let davNow: ReturnType<typeof createCrmDav> | null = null
   async function listen(): Promise<void> {
     secret = randomBytes(24).toString('base64url')
     const prefix = `/${secret}`
     // The secret path part is taken off each request's own address below; Windows sends it back in the Destination of a rename or a move, so the handler takes it off there too (the rename bug of 4 Dec 2026).
-    const dav = createCrmDav({ service: o.service, names: 'windows', deleteStatus: 423, log: o.log, prefix })
+    const dav = (davNow = createCrmDav({ service: o.service, names: 'windows', deleteStatus: 423, log: o.log, prefix }))
     server = http.createServer((req, res) => {
       const host = String(req.headers.host ?? '')
       if (host !== `127.0.0.1:${port}` || req.headers.origin !== undefined) {
@@ -158,6 +160,10 @@ export function createWinDav(o: WinDavOptions) {
   }
 
   async function closeServer(): Promise<void> {
+    // F-423: a new file with an 8-hex name that its program has not renamed or deleted is a real file: saved now, before the server goes (E1)
+    const d = davNow
+    davNow = null
+    await d?.close().catch(() => undefined)
     const s = server
     server = null
     secret = ''

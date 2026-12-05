@@ -33,6 +33,8 @@ export const NT = {
   NOT_A_DIRECTORY: 0xc0000103 | 0,
   UNEXPECTED_NETWORK_ERROR: 0xc00000c4 | 0,
   IO_DEVICE_ERROR: 0xc0000185 | 0,
+  /** F-423: "the file is currently not available for use on this computer": the answer for a file whose bytes Google would not give (its web page or notice came instead): known, not a broken network. */
+  FILE_IS_OFFLINE: 0xc0000267 | 0,
 } as const
 
 export const FILE_ATTRIBUTE_READONLY = 0x1
@@ -218,8 +220,9 @@ export function createFsAnswers(ops: FsOps) {
           if (n <= 0) break
           got += n
         }
-      } catch {
-        return { status: got > 0 ? NT.SUCCESS : NT.UNEXPECTED_NETWORK_ERROR, bytes: got }
+      } catch (e) {
+        // F-423: a status the agent named (a file Google would not give: FILE_IS_OFFLINE; one the CRM does not allow: ACCESS_DENIED) is answered as it is; anything unknown is still the network error
+        return { status: got > 0 ? NT.SUCCESS : e instanceof FsStatusError ? e.nt : NT.UNEXPECTED_NETWORK_ERROR, bytes: got }
       }
       return got > 0 ? { status: NT.SUCCESS, bytes: got } : { status: NT.END_OF_FILE, bytes: 0 }
     },

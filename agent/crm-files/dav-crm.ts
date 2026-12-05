@@ -41,6 +41,9 @@ export interface CrmDavOptions {
   /** o4fb7: how long a folder's listing is kept while the service's view of the tree is the same (ms, default 4000; 0 = never kept). */
   listMs?: number
   log?: { info(m: string): void; warn(m: string): void }
+  /** F-423: the timer for a provisional file's grace period (isProgramTempName), and how long it is (ms, default PROVISIONAL_MS): tests give a fake. */
+  timer?: (fn: () => void, ms: number) => () => void
+  provisionalMs?: number
 }
 
 /** A side file, or an empty new file waiting for its first bytes. */
@@ -49,13 +52,43 @@ interface Side {
   mtime: number
   /** An empty file of a normal name: becomes a CRM file on its first save. */
   pending: boolean
+  /** F-423: a new file with an 8-hex extension-less name (isProgramTempName): kept here until its program renames or deletes it, or PROVISIONAL_MS pass, then it is saved as a normal file. */
+  temp?: boolean
 }
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
-/** Names programs make next to a document: kept in memory here, never sent to the CRM. */
+/**
+ * Names programs make next to a document: kept in memory here, never sent to the CRM. These are FILES' names only: a folder is never a side name, anywhere (a date folder, a folder called x.tmp are
+ * ordinary folders: renamed to, created, moved, listed and synced like any other). Office's own are here, so that a "safe save" never reaches the CRM: Word's and Excel's owner files (~$name),
+ * Word's ~WRD####.tmp / ~WRL####.tmp, PowerPoint's ppt####.tmp and anything .tmp. Excel's TEMPORARY FILES (8 hex characters, NO extension) are NOT here: see isProgramTempName.
+ */
 export function isSideName(name: string): boolean {
   return /^(\.~lock\..*#|~\$.*|\.goutputstream-.*|\.#.*|\._.*|.*~|.*\.sw[a-p]|.*\.tmp|\.directory|\.hidden|desktop\.ini|thumbs\.db|\.ds_store)$/i.test(name)
+}
+
+/**
+ * F-423 (5 Dec 2026): EXCEL'S TEMPORARY FILES have an 8-character hex name and NO extension (5D3A91C0, either case). Excel's safe save writes one, renames the original to a second such name, renames the
+ * first to the original's name and deletes the old one; without a rule for them the drive uploaded the temp as a new CRM file, RENAMED the real file in the CRM to the second name and left a junk record.
+ * BUT the same shape is an ordinary name in this CRM (a date such as 20261205, an 8-digit number, cafe0123), so this is NOT a side name and it is used in exactly two places, in the in-app drive and WebDAV:
+ *  (1) renaming an existing CRM FILE (never a folder) to such a name is refused: that is Excel's second step and it must not touch the CRM (a person renaming a file to an extension-less 8-digit name
+ *      is very rare, and gets "access denied" and can add an extension);
+ *  (2) a NEW file with such a name is PROVISIONAL: kept on this PC; renamed to a document name or over an original it is a new file or a new VERSION as always, deleted it is dropped, and if nobody
+ *      renames or deletes it within PROVISIONAL_MS after its last handle closed it is saved as a normal file, so a real file called cafe0123 or 12345678 always reaches the CRM.
+ * Folders and the synced folder's ignore rules never use it.
+ */
+export function isProgramTempName(name: string): boolean {
+  return /^[0-9a-f]{8}$/i.test(name)
+}
+
+/** How long a provisional file (isProgramTempName) waits after its last handle closed for its program to rename or delete it, before it is saved as a normal file. Office does these steps within a second; 90 s is far past any slow disk or scan. */
+export const PROVISIONAL_MS = 15_000
+
+/** A timer that does not keep the process alive; returns what cancels it. Tests give their own. */
+export const defaultTimer = (fn: () => void, ms: number): (() => void) => {
+  const t = setTimeout(fn, ms)
+  t.unref?.()
+  return () => clearTimeout(t)
 }
 
 /** The CRM's name made legal for Linux. */
@@ -221,6 +254,61 @@ const ALLOW = 'OPTIONS, GET, HEAD, PUT, MKCOL, MOVE, COPY, PROPFIND, PROPPATCH, 
 export function createCrmDav(o: CrmDavOptions) {
   const started = o.started ?? Date.now()
   const sides = new Map<string, Side>()
+  /** F-423: what cancels the grace timer of each provisional file (by side key). */
+  const graceTimers = new Map<string, () => void>()
+  const timer = o.timer ?? defaultTimer
+  /** A side file is let go, and so is the grace timer of a provisional one (a delete or a rename ends its wait). */
+  const forgetSide = (key: string) => {
+    graceTimers.get(key)?.()
+    graceTimers.delete(key)
+    provisionalWhere.delete(key)
+    sides.delete(key)
+  }
+  /** Where each provisional file lives (its folder and name), for the stop hook. */
+  const provisionalWhere = new Map<string, { parent: CrmNode; name: string }>()
+  /**
+   * The stop hook (E1): every provisional file is a real file if nobody renamed or deleted it, so when the server stops (the agent or the mount is stopped cleanly) they are all saved NOW, never lost.
+   * (Residual, said once: a KILL of the agent inside the grace period still loses the PUT it holds in memory, after the client was told 201: 15 s at most. And a PUT too big for the side-file memory
+   * (32 MiB) is an ordinary file at once: an Excel temp that big becomes a visible record named like the temp; Excel on WebDAV is the rare fallback path, so that is accepted.)
+   */
+  const settleAllProvisional = async (): Promise<void> => {
+    for (const [key, where] of [...provisionalWhere]) {
+      const side = sides.get(key)
+      graceTimers.get(key)?.()
+      graceTimers.delete(key)
+      provisionalWhere.delete(key)
+      if (!side || !side.temp || side.bytes.length === 0) continue
+      try {
+        await save(where.parent, where.name, null, Readable.from([side.bytes]), side.bytes.length)
+        if (sides.get(key) === side) sides.delete(key)
+        o.log?.info('crm drive: a new file with an 8-character hex name that nobody renamed or deleted was saved as a normal file (the drive stopped)')
+      } catch (e) {
+        o.log?.warn(`crm drive: a file with an 8-character hex name could not be saved when the drive stopped: ${e instanceof Error ? e.message.slice(0, 120) : 'failed'}`)
+      }
+    }
+  }
+  /** A provisional file waits: if it is still there, still unrenamed and undeleted, when the time is up, it is a real file and is saved as one (a failure leaves it here and says so). */
+  const holdProvisional = (parent: CrmNode, name: string) => {
+    const key = sideKey(parent.id, name)
+    provisionalWhere.set(key, { parent, name })
+    graceTimers.get(key)?.()
+    graceTimers.set(
+      key,
+      timer(() => {
+        graceTimers.delete(key)
+        provisionalWhere.delete(key)
+        const side = sides.get(key)
+        if (!side || !side.temp || side.bytes.length === 0) return
+        void save(parent, name, null, Readable.from([side.bytes]), side.bytes.length).then(
+          () => {
+            if (sides.get(key) === side) forgetSide(key)
+            o.log?.info('crm drive: a new file with an 8-character hex name that nobody renamed or deleted was saved as a normal file')
+          },
+          (e: unknown) => o.log?.warn(`crm drive: a file with an 8-character hex name could not be saved: ${e instanceof Error ? e.message.slice(0, 120) : 'failed'}`),
+        )
+      }, o.provisionalMs ?? PROVISIONAL_MS),
+    )
+  }
   const sideKey = (parentId: string, name: string) => `${parentId}\u0000${name}`
   const sidesIn = (parentId: string) => [...sides].filter(([k]) => k.startsWith(`${parentId}\u0000`)).map(([k, v]) => ({ name: k.slice(parentId.length + 1), side: v }))
   const sideBytes = () => [...sides.values()].reduce((n, s) => n + s.bytes.length, 0)
@@ -481,6 +569,18 @@ export function createCrmDav(o: CrmDavOptions) {
           sides.set(sideKey(parent.id, name), { bytes, mtime: Date.now(), pending: false })
           return send(res, existed ? 204 : 201)
         }
+        // F-423: a NEW file with an 8-hex extension-less name is provisional (Excel's temp file, or a real file called cafe0123): kept here for its grace period (a bigger one than fits here is simply a normal file)
+        if (isProgramTempName(name) && (f.kind === 'none' || f.kind === 'side')) {
+          const declared = lengthOf(req)
+          const room = SIDE_MAX - sideBytes() + (f.kind === 'side' ? f.side.bytes.length : 0)
+          if (declared !== null && declared > 0 && declared <= Math.min(room, 32 * 1024 * 1024)) {
+            const bytes = await readAll(req, Math.min(room, 32 * 1024 * 1024))
+            const existed = f.kind === 'side'
+            sides.set(sideKey(parent.id, name), { bytes, mtime: Date.now(), pending: false, temp: true })
+            holdProvisional(parent, name)
+            return send(res, existed ? 204 : 201)
+          }
+        }
         const size = lengthOf(req)
         if (size === null) return send(res, 411, 'Send the size of the file (Content-Length).')
         if (size > CRM_FILES_MAX_UPLOAD) return send(res, 413, `A file is at most ${CRM_FILES_MAX_UPLOAD / 1024 / 1024} MB here.`)
@@ -491,7 +591,7 @@ export function createCrmDav(o: CrmDavOptions) {
           return send(res, existed ? 204 : 201)
         }
         const how = await save(parent, name, f.kind === 'node' ? f.node : null, req, size)
-        if (f.kind === 'side') sides.delete(sideKey(parent.id, name))
+        if (f.kind === 'side') forgetSide(sideKey(parent.id, name))
         o.log?.info(isPersonalId(parent.id) ? `crm drive: ${how === 'version' ? 'a new version of a file' : 'a new file'} in the Users folder` : `crm drive: ${how === 'version' ? 'a new version of' : 'a new file'} "${name}"`)
         return send(res, how === 'version' || f.kind === 'spooled' ? 204 : 201)
       }
@@ -507,7 +607,7 @@ export function createCrmDav(o: CrmDavOptions) {
       case 'DELETE': {
         const f = await find(parts)
         if (f.kind === 'side') {
-          sides.delete(sideKey(f.parent.id, f.name))
+          forgetSide(sideKey(f.parent.id, f.name))
           return send(res, 204)
         }
         if (f.kind === 'none') return send(res, 404, 'Not found.')
@@ -538,21 +638,23 @@ export function createCrmDav(o: CrmDavOptions) {
         if ((to.kind === 'node' || to.kind === 'spooled') && !(from.kind === 'side' && method === 'MOVE' && (to.kind === 'spooled' || !to.node.isFolder))) return send(res, 412, 'That name is already used there; nothing is replaced here.')
 
         if (from.kind === 'side') {
-          if (isSideName(toName) || (from.side.pending && to.kind !== 'node')) {
-            sides.set(sideKey(toParent.id, toName), { ...from.side, bytes: Buffer.from(from.side.bytes), mtime: Date.now() })
+          const toTemp = isProgramTempName(toName) && to.kind !== 'node' && to.kind !== 'spooled'
+          if (isSideName(toName) || toTemp || (from.side.pending && to.kind !== 'node')) {
+            sides.set(sideKey(toParent.id, toName), { ...from.side, bytes: Buffer.from(from.side.bytes), mtime: Date.now(), ...(toTemp && !isSideName(toName) ? { temp: true } : { temp: undefined }) })
+            if (toTemp && !isSideName(toName) && from.side.bytes.length > 0) holdProvisional(toParent, toName)
           } else {
             await save(toParent, toName, to.kind === 'node' ? to.node : null, Readable.from([from.side.bytes]), from.side.bytes.length)
-            if (to.kind === 'side') sides.delete(sideKey(toParent.id, toName))
+            if (to.kind === 'side') forgetSide(sideKey(toParent.id, toName))
           }
-          if (method === 'MOVE') sides.delete(sideKey(from.parent.id, from.name))
+          if (method === 'MOVE') forgetSide(sideKey(from.parent.id, from.name))
           return send(res, to.kind === 'none' ? 201 : 204)
         }
 
         if (from.kind === 'spooled') {
           // A save kept on this PC: it can be renamed or moved while it waits (a program's own save does that), not copied or replaced.
           if (method === 'COPY') return send(res, 403, 'That save is still on its way to the CRM. Copy it when it is there.')
-          if (isSideName(toName)) return send(res, 403, 'A CRM file is not renamed to a name programs use for their own files.')
-          if (to.kind === 'side') sides.delete(sideKey(toParent.id, toName))
+          if (isSideName(toName) || isProgramTempName(toName)) return send(res, 403, 'A CRM file is not renamed to a name programs use for their own files.')
+          if (to.kind === 'side') forgetSide(sideKey(toParent.id, toName))
           const ok = svc().spool?.rename(from.entry.id, { parent: toParent.id, name: toName, project: toParent.name })
           if (!ok) {
             // A save that is going up RIGHT NOW cannot be renamed in the spool. Nothing is lost by waiting for it: when the CRM has it, the same rename is made on the CRM's own file (once).
@@ -585,11 +687,12 @@ export function createCrmDav(o: CrmDavOptions) {
           return send(res, 201)
         }
 
-        if (isSideName(toName)) return send(res, 403, 'A CRM file is not renamed to a name programs use for their own files.')
+        // E2: an EXISTING file with an 8-hex name may be moved to another folder under that same name; renamed to another 8-hex name (Excel's second step) it is refused
+        if (!n.isFolder && (isSideName(toName) || (isProgramTempName(toName) && toName.toLowerCase() !== n.name.toLowerCase() && toName.toLowerCase() !== (parts.at(-1) ?? '').toLowerCase()))) return send(res, 403, 'A CRM file is not renamed to a name programs use for their own files.')
         if (!fromParent) return send(res, 403, 'Not that one.')
         if (fromParent.id !== toParent.id) await svc().move(n.id, toParent.id)
         if (toName !== (parts.at(-1) as string)) await svc().rename(n.id, toName)
-        if (to.kind === 'side') sides.delete(sideKey(toParent.id, toName))
+        if (to.kind === 'side') forgetSide(sideKey(toParent.id, toName))
         o.log?.info(isPersonalId(n.id) ? `crm drive: an item of the Users folder was ${fromParent.id !== toParent.id ? 'moved' : 'renamed'}` : `crm drive: "${n.name}" ${fromParent.id !== toParent.id ? 'moved' : 'renamed'}${toName !== n.name ? ` to "${toName}"` : ''}`)
         return send(res, 201)
       }
@@ -614,7 +717,7 @@ export function createCrmDav(o: CrmDavOptions) {
     }
   }
 
-  return async function crmDav(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const crmDav = async function crmDav(req: IncomingMessage, res: ServerResponse): Promise<void> {
     // o4fb7: a change made through here drops the kept listings at once (the service's generation changes too; this is the belt to its braces).
     const changes = !['GET', 'HEAD', 'PROPFIND', 'OPTIONS', 'LOCK', 'UNLOCK'].includes((req.method ?? 'GET').toUpperCase())
     if (changes) listings.clear()
@@ -640,4 +743,5 @@ export function createCrmDav(o: CrmDavOptions) {
       req.resume()
     }
   }
+  return Object.assign(crmDav, { close: settleAllProvisional })
 }

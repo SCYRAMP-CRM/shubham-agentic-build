@@ -3,6 +3,8 @@
 // needs: 'admin' (an administrator PowerShell, a UAC prompt), 'sudo' (typed by the person on that PC), 'none' (the person's own account), or
 // 'person' (something only the person can do, e.g. a sign-in: never automatic).
 
+import { NODE_PROVED } from '../shared/node-proved.ts'
+
 export type FixOs = 'windows' | 'linux'
 export type FixRights = 'admin' | 'sudo' | 'none' | 'person'
 
@@ -43,7 +45,8 @@ const whisperFix = (c: FixContext, part: 'program' | 'model') =>
 /** Row id → its fix on each system. A row with no entry for a system has no command there (it is ok or not used there). */
 export const DEP_FIXES: Readonly<Record<string, Partial<Record<FixOs, FixSpec>>>> = {
   node: {
-    windows: fixed('winget install --id OpenJS.NodeJS.LTS -e', 'admin'),
+    // F-422 parts 4 and 5: EXACTLY the Node Christopher is proved with (NODE_PROVED: the Codex bridge refuses any other version). winget's package OpenJS.NodeJS.LTS carries only Node 26 now (5 Dec 2026), so the 24 line is its own package: OpenJS.NodeJS.24.
+    windows: fixed(`winget install --id OpenJS.NodeJS.24 -e --version ${NODE_PROVED}`, 'admin'),
   },
   npm: {
     windows: {

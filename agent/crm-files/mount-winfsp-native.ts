@@ -4,6 +4,7 @@ import { access } from 'node:fs/promises'
 import { Worker } from 'node:worker_threads'
 import { CRM_AGENT_DRIVE_LABEL, CRM_FILES_REASONS, type CrmMountStatus } from '../../shared/crm-files.ts'
 import type { CrmFilesService } from './service.ts'
+import { createDriveTrace } from './drive-trace.ts'
 import { answerBridgeRequest, newBridgeBuffers, type BridgeBuffers, type BridgeRequest } from './winfsp-bridge.ts'
 import { createCrmFsHandler } from './winfsp-crm.ts'
 import { WINFSP_DLL } from './winfsp-native.ts'
@@ -38,6 +39,8 @@ export interface NativeOptions {
   /** Tests: another worker (a fake), and the file system's answers about the letter. */
   /** The "Save into the drive" setting, read when the drive starts. Left out = OFF: read-only, exactly as before the saves existed. */
   writable?: () => boolean
+  /** F-423: the trace of the changes programs ask the drive to make (drive-trace.ts), read when the drive starts: left out or false = off. */
+  trace?: () => boolean
   createWorker?: (data: { bufs: BridgeBuffers; letter: string; dll: string; label: string; writable: boolean }) => WorkerLike
   exists?: (letter: string) => Promise<boolean>
   startMs?: number
@@ -113,7 +116,7 @@ export function createWinNative(o: NativeOptions) {
       const bufs = newBridgeBuffers()
       // Saves go into the CRM only when the person turned "Save into the drive" on AND the agent keeps a spool; otherwise the volume is declared read-only and every change is refused.
       const writable = (o.writable?.() ?? false) && !!o.service()?.save
-      const handler = (handlerNow = createCrmFsHandler(o.service, { log: o.log, allowWrites: () => writable }))
+      const handler = (handlerNow = createCrmFsHandler(o.service, { log: o.log, allowWrites: () => writable, ...(o.log && o.trace?.() ? { trace: createDriveTrace(o.log) } : {}) }))
       ready = false
       exited = false
       // From here until a clean end the marker says "the in-app drive is (being) served by this process".

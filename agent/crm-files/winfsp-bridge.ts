@@ -118,7 +118,9 @@ export function createBridgeClient(port: BridgePort, bufs: BridgeBuffers, timeou
       const length = Math.min(into.length, READ_PART)
       const r = ask({ op: 'read', path, offset, length })
       if (r.result === NOT_FOUND) throw new Error('gone')
-      if (r.result !== OK) throw new Error('read failed')
+      if (r.result === FAILED) throw new Error('read failed')
+      // F-423: any other result is the NTSTATUS the agent chose for this read (the save calls above do the same)
+      if (r.result !== OK) throw new FsStatusError(r.result)
       into.set(d.subarray(0, r.length), 0)
       return r.length
     },

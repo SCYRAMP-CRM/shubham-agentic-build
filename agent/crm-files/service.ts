@@ -47,12 +47,26 @@ export class CrmFilesError extends Error {
   code: CrmFilesErrorCode
   /** od0b1: what Google Drive answered when it refused (its status, and its reason word when it gave one), so the uploads can tell a busy Google from a refusal. */
   upstream?: { status: number; reason?: string }
-  constructor(status: number, code: CrmFilesErrorCode, message: string, upstream?: { status: number; reason?: string }) {
+  /**
+   * F-423: a KNOWN reason a read of Google's bytes failed, so the drive can answer a status the program can act on instead of a vague network error: 'google-page' (Google's web page in place of the file),
+   * 'scan-page' (its virus-scan notice), 'harmful' (Google marked the file). Only these; anything else is not named.
+   */
+  kind?: 'google-page' | 'scan-page' | 'harmful'
+  /** F-423, for the drive's failure log (never shown to a person): which way the bytes were being read when this failed ('crm-check', 'drive-api', 'crm-raw'), the first one that stamped it. */
+  route?: string
+  /** F-423, for the log: what Google's Drive API last answered for this file ("403 fileNotDownloadable"), when it was asked and said no (the read then went to the CRM's download). */
+  api?: string
+  /** F-423, for the log: the HTTP status of the CRM's route when this is a refusal of it. */
+  crm?: number
+  /** F-423: the WinFsp status (an NTSTATUS) the in-app drive answers a read with, when the reason is known; the bridge sends it to the worker as it is (the same `nt` the drive's own FsStatusError has). */
+  nt?: number
+  constructor(status: number, code: CrmFilesErrorCode, message: string, upstream?: { status: number; reason?: string }, kind?: 'google-page' | 'scan-page' | 'harmful') {
     super(message)
     this.name = 'CrmFilesError'
     this.status = status
     this.code = code
     if (upstream) this.upstream = upstream
+    if (kind) this.kind = kind
   }
 }
 
@@ -224,14 +238,21 @@ export function downloadViaFile(dir: string): () => DownloadVia {
 }
 
 /**
- * o813f: the Google Drive id in a link the CRM keeps for a file, read the way the CRM's own download reads it (sam-crm-be fileController driveDirectUrl: drive.google.com/file/d/<id>,
- * drive.google.com/open|uc|thumbnail?id=<id>, lh<n>.googleusercontent.com/d/<id>; an id of 20 characters at least). Null for anything else, which is read through the CRM as before.
+ * o813f: the Google Drive id in a link the CRM keeps for a file (sam-crm-be fileController driveDirectUrl reads drive.google.com/file/d/<id>, drive.google.com/open|uc|thumbnail?id=<id>,
+ * lh<n>.googleusercontent.com/d/<id>; an id of 20 characters at least). Null for anything else, which is read through the CRM as before.
+ * F-423 (Shubham, 5 Dec 2026: "Word, Excel and PowerPoint do not work on the drive"): Google gives an uploaded Word, Excel or PowerPoint file (real .docx/.xlsx/.pptx bytes) a link on
+ * docs.google.com, not on drive.google.com: https://docs.google.com/spreadsheets/d/<id>/edit?usp=drivesdk&ouid=..&rtpof=true&sd=true (document / presentation / drawings the same way). The CRM keeps
+ * that link as the record's fileUrl, and the CRM's own download leaves it unchanged, so it fetched Google's WEB PAGE for every Office file. The id in it is the Drive file's own id: the
+ * Drive API reads the bytes by it like any other file (a Google-native Doc has no bytes there: 403 fileNotDownloadable, and the read falls back as before). A published-to-the-web link
+ * (/d/e/2PACX-...) has no Drive id in it and stays null. The optional /u/<n>/ is the account number Google puts in a link some people copy.
  */
 export function driveIdOf(url: string): string | null {
   const m =
-    /^https?:\/\/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]{20,})/i.exec(url) ??
+    /^https?:\/\/drive\.google\.com\/file\/(?:u\/\d+\/)?d\/([A-Za-z0-9_-]{20,})/i.exec(url) ??
     /^https?:\/\/drive\.google\.com\/(?:open|uc|thumbnail)\?(?:[^#]*&)?id=([A-Za-z0-9_-]{20,})/i.exec(url) ??
-    /^https?:\/\/lh\d\.googleusercontent\.com\/d\/([A-Za-z0-9_-]{20,})/i.exec(url)
+    /^https?:\/\/lh\d\.googleusercontent\.com\/d\/([A-Za-z0-9_-]{20,})/i.exec(url) ??
+    /^https?:\/\/docs\.google\.com\/(?:spreadsheets|document|presentation|drawings)\/(?:u\/\d+\/)?d\/([A-Za-z0-9_-]{20,})/i.exec(url) ??
+    /^https?:\/\/docs\.google\.com\/file\/(?:u\/\d+\/)?d\/([A-Za-z0-9_-]{20,})/i.exec(url)
   return m ? m[1] : null
 }
 
@@ -468,6 +489,11 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
 
   /** A CRM answer that is not good, as the error the caller sees. The CRM's own words are kept short and carry no credential. */
   async function refusal(r: Response, what: string): Promise<CrmFilesError> {
+    const e = await refusalOf(r, what)
+    e.crm = r.status
+    return e
+  }
+  async function refusalOf(r: Response, what: string): Promise<CrmFilesError> {
     let why = ''
     try {
       const b: unknown = await r.json()
@@ -1330,6 +1356,28 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     return driveIdOf(f.fileUrl)
   }
 
+  // ---- F-423: what the drive's failure log says about a failed read (never shown to a person, never a name, an id or a token) -------------------------------
+  /** What Google's Drive API last answered for a Drive id it was asked about and said no to ("403 fileNotDownloadable", "no Drive token"): the latest 64. The read then went to the CRM's download. */
+  const apiAnswers = new Map<string, string>()
+  const noteApi = (driveId: string, answer: string | null) => {
+    apiAnswers.delete(driveId)
+    if (answer === null) return
+    apiAnswers.set(driveId, answer)
+    if (apiAnswers.size > 64) apiAnswers.delete(apiAnswers.keys().next().value as string)
+  }
+  /** Says on a failed read which way it was going ('crm-check', 'drive-api', 'crm-raw') and what Google's API said for the file: the first way that stamps an error keeps it. */
+  function stamp(e: unknown, route: string, f?: RawFile): void {
+    if (!(e instanceof CrmFilesError)) return
+    if (!e.route) e.route = route
+    const id = f ? apiDriveId(f) : null
+    const said = id ? apiAnswers.get(id) : undefined
+    if (said && !e.api) e.api = said
+  }
+  const stamped = <E>(e: E, route: string, f?: RawFile): E => {
+    stamp(e, route, f)
+    return e
+  }
+
   // ---- o4fb7: the bytes cache ---------------------------------------------------------------------------------------------
   /** A file's place in the bytes cache: its id and its CRM version (a new version is a new place; the CRM's own size, not a learned one, so the key stays put). */
   const cacheKey = (f: RawFile) => `${f.id}|${versionToken({ fileKey: f.fileKey, modifiedAt: f.updatedAt ?? f.createdAt, size: f.fileSize, versions: f.versions })}`
@@ -1353,8 +1401,8 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
   const sourceOf = (f: RawFile) => async (): Promise<{ chunks: AsyncIterable<Buffer>; size: number | null }> => {
     const driveId = apiDriveId(f)
     if (driveId) {
-      await crmLetsOpen(f)
-      const viaApi = await driveWhole(driveId, f)
+      await crmLetsOpen(f).catch(e => { throw stamped(e, 'crm-check', f) })
+      const viaApi = await driveWhole(driveId, f).catch(e => { throw stamped(e, 'drive-api', f) })
       if (viaApi) return { chunks: viaApi.stream as AsyncIterable<Buffer>, size: viaApi.size }
       markThroughCrm(cacheKey(f))
     }
@@ -1362,10 +1410,10 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     try {
       r = await client.request('GET', `org/files/${encodeURIComponent(f.id)}/raw`)
     } catch (e) {
-      if ((e as Error)?.name === 'CrmNotSignedIn') throw new CrmFilesError(409, 'crm-signin', CRM_FILES_REASONS.signedOut)
-      throw new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown)
+      if ((e as Error)?.name === 'CrmNotSignedIn') throw stamped(new CrmFilesError(409, 'crm-signin', CRM_FILES_REASONS.signedOut), 'crm-raw', f)
+      throw stamped(new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown), 'crm-raw', f)
     }
-    if (!r.ok || !r.body) throw await refusal(r, 'this file')
+    if (!r.ok || !r.body) throw stamped(await refusal(r, 'this file'), 'crm-raw', f)
     const len = Number(r.headers.get('content-length'))
     return { chunks: crmChunks(r.body, f), size: r.headers.has('content-length') && Number.isSafeInteger(len) && len >= 0 ? len : f.fileSize }
   }
@@ -1441,13 +1489,15 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       if (!/html/i.test(f.fileType ?? '') && /^\s*(?:<!doctype html|<html)/i.test(Buffer.concat(head).subarray(0, 512).toString('latin1'))) {
         await more(256 * 1024)
         const page = Buffer.concat(head).toString('utf8')
-        if (SCAN_NOTICE.test(page)) throw new CrmFilesError(502, 'failed', DOWNLOAD_WORDS.scanPage)
+        if (SCAN_NOTICE.test(page)) throw new CrmFilesError(502, 'failed', DOWNLOAD_WORDS.scanPage, undefined, 'scan-page')
         // o4fb7: any other page of Google's (a preview, a sign-in, a limit) for a file that is not a web page itself: refused, never handed on as the file
         // (a 5.9 MB .pptx came as 1.1 MB of Google's HTML on 14 Nov). A file whose own name says it is a web page is passed on as it is.
-        if (!/\.(?:html?|xhtml|svg|xml)$/i.test(f.fileName) && /google/i.test(page)) throw new CrmFilesError(502, 'failed', DOWNLOAD_WORDS.googlePage)
+        if (!/\.(?:html?|xhtml|svg|xml)$/i.test(f.fileName) && /google/i.test(page)) throw new CrmFilesError(502, 'failed', DOWNLOAD_WORDS.googlePage, undefined, 'google-page')
       }
       if (headLen) yield Buffer.concat(head)
       if (!ended) yield* chunks
+    } catch (e) {
+      throw stamped(e, 'crm-raw', f)
     } finally {
       await chunks.return(undefined)
     }
@@ -1489,6 +1539,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       } catch (e) {
         if (e instanceof CrmFilesError && e.code === 'crm-signin') throw e
         if (e instanceof CrmFilesError && e.code === 'forbidden') upload = { ok: false, at: now() }
+        noteApi(driveId, 'no Drive token')
         return 'crm'
       }
       let res: Response
@@ -1503,9 +1554,12 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
         await pause(300 * (attempt + 1))
         continue
       }
-      if (res.ok || res.status === 416) return res
+      if (res.ok || res.status === 416) {
+        noteApi(driveId, null)
+        return res
+      }
       const reason = await googleReason(res)
-      if (res.status === 403 && reason === 'cannotDownloadAbusiveFile') throw new CrmFilesError(403, 'forbidden', DOWNLOAD_WORDS.harmful, { status: 403, reason })
+      if (res.status === 403 && reason === 'cannotDownloadAbusiveFile') throw new CrmFilesError(403, 'forbidden', DOWNLOAD_WORDS.harmful, { status: 403, reason }, 'harmful')
       if (res.status === 401 && !renewed) {
         renewed = true
         token = null
@@ -1515,6 +1569,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
         await pause(300 * (attempt + 1))
         continue
       }
+      noteApi(driveId, `${res.status}${reason ? ` ${reason}` : ''}`)
       return 'crm'
     }
     return 'crm'
@@ -1910,18 +1965,18 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       }
       const driveId = apiDriveId(f)
       if (driveId) {
-        await crmLetsOpen(f)
-        const viaApi = await driveWhole(driveId, f)
+        await crmLetsOpen(f).catch(e => { throw stamped(e, 'crm-check', f) })
+        const viaApi = await driveWhole(driveId, f).catch(e => { throw stamped(e, 'drive-api', f) })
         if (viaApi) return viaApi
       }
       let r: Response
       try {
         r = await client.request('GET', `org/files/${encodeURIComponent(f.id)}/raw`)
       } catch (e) {
-        if ((e as Error)?.name === 'CrmNotSignedIn') throw new CrmFilesError(409, 'crm-signin', CRM_FILES_REASONS.signedOut)
-        throw new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown)
+        if ((e as Error)?.name === 'CrmNotSignedIn') throw stamped(new CrmFilesError(409, 'crm-signin', CRM_FILES_REASONS.signedOut), 'crm-raw', f)
+        throw stamped(new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown), 'crm-raw', f)
       }
-      if (!r.ok || !r.body) throw await refusal(r, 'this file')
+      if (!r.ok || !r.body) throw stamped(await refusal(r, 'this file'), 'crm-raw', f)
       const len = Number(r.headers.get('content-length'))
       // o813f: looked at BEFORE anything is answered, so Google's virus-scan notice in place of the file is an error, never a download.
       const chunks = crmChunks(r.body, f)
@@ -1999,8 +2054,8 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
         }
       }
       if (driveId) {
-        await crmLetsOpen(f)
-        const viaApi = await drivePart(driveId, start, length)
+        await crmLetsOpen(f).catch(e => { throw stamped(e, 'crm-check', f) })
+        const viaApi = await drivePart(driveId, start, length).catch(e => { throw stamped(e, 'drive-api', f) })
         if (viaApi) return viaApi
         const fromDownload = await waitForDownload?.()
         if (fromDownload) return fromDownload
@@ -2011,14 +2066,14 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       } catch (e) {
         const kept = await fromKeptCopy()
         if (kept) return kept
-        if ((e as Error)?.name === 'CrmNotSignedIn') throw new CrmFilesError(409, 'crm-signin', CRM_FILES_REASONS.signedOut)
-        throw new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown)
+        if ((e as Error)?.name === 'CrmNotSignedIn') throw stamped(new CrmFilesError(409, 'crm-signin', CRM_FILES_REASONS.signedOut), 'crm-raw', f)
+        throw stamped(new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown), 'crm-raw', f)
       }
       if (r.status === 206) {
         const b = Buffer.from(await r.arrayBuffer())
         return b.length > length ? b.subarray(0, length) : b
       }
-      if (!r.ok || !r.body) throw await refusal(r, 'this file')
+      if (!r.ok || !r.body) throw stamped(await refusal(r, 'this file'), 'crm-raw', f)
       // The CRM answered the whole file (it ignored the range): read and drop what is before `start`, keep `length`, and stop reading. o813f: Google's virus-scan notice is refused.
       return await sliceOf(crmChunks(r.body, f), start, length)
     },

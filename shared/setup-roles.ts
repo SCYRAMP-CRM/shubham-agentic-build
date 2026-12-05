@@ -47,7 +47,10 @@ export function setupTabFromParam(tabs: readonly SetupRole[], raw: string | null
  * This table is Shubham's to change: one line per step.
  */
 export const STEP_ROLES: Readonly<Record<string, readonly SetupRole[]>> = {
-  'node-git-claude': ['admin'],
+  // F-422: Node, Git and Claude Code are three steps now (they were 'node-git-claude'): all three for the Admin tab, in the list's own order.
+  node: ['admin'],
+  git: ['admin'],
+  'claude-code': ['admin'],
   chrome: ['admin'],
   tailscale: ['normal', 'admin'],
   phone: ['normal', 'admin'],

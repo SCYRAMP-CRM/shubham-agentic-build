@@ -226,6 +226,7 @@ export function createLinuxMount(o: LinuxMountOptions): MountDriver & { resume()
       const r = await run(b.g, ['mount', '-u', uri()], b.e)
       if (r.code !== 0) o.log?.warn(`crm drive: gio mount -u: ${r.err.split('\n')[0]?.slice(0, 200) ?? r.code}`)
     }
+    await dav.close().catch(() => undefined) // F-423: a new file with an 8-hex name nobody renamed or deleted is saved now, never lost (E1)
     await unlisten()
     save(false)
     o.log?.info('crm drive: off')

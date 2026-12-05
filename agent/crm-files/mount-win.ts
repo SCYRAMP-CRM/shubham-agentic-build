@@ -173,7 +173,7 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
   let davFailure: { reason: string; code: CrmMountStatus['reasonCode'] } | null = null
   let nativeFailure: { reason: string; code: CrmMountStatus['reasonCode'] } | null = null
   // The two ways that live in this process are made for the current letter; choosing another letter makes them again (only the ones made here, not a stand-in given by a test).
-  const makeNative = () => (o.nativeFor && platform === 'win32' ? o.nativeFor({ letter, label: driveName, writable: () => readState().saves === true }) : o.service && platform === 'win32' ? createWinNative({ letter, label: driveName, service: o.service, log: o.log, writable: () => readState().saves === true, markerFile: path.join(o.dir, INAPP_MARKER), exists: o.driveExists ? async l => o.driveExists!(l) : undefined }) : null)
+  const makeNative = () => (o.nativeFor && platform === 'win32' ? o.nativeFor({ letter, label: driveName, writable: () => readState().saves === true }) : o.service && platform === 'win32' ? createWinNative({ letter, label: driveName, service: o.service, log: o.log, writable: () => readState().saves === true, trace: () => readState().trace === true, markerFile: path.join(o.dir, INAPP_MARKER), exists: o.driveExists ? async l => o.driveExists!(l) : undefined }) : null)
   const makeDav = () => (o.service && platform === 'win32' ? createWinDav({ letter, service: o.service, log: o.log, run: o.davRun, driveExists: o.driveExists, exists: o.driveExists ? async l => o.driveExists!(l) : undefined, trace: o.davTrace }) : null)
   const madeNative = o.native === undefined
   const madeDav = o.dav === undefined
@@ -181,10 +181,10 @@ export function createWinMount(o: WinMountOptions): MountDriver & { resume(): Pr
   let dav = o.dav ?? (madeDav ? makeDav() : null)
 
   // What the person chose, kept across restarts: on (true: started by hand and left on; false: stopped on purpose; nothing: never touched) and auto (mount by itself; ON unless false).
-  const readState = (): { on?: boolean; auto?: boolean; crashed?: string; stops?: string[]; saves?: boolean; letter?: string } => {
+  const readState = (): { on?: boolean; auto?: boolean; crashed?: string; stops?: string[]; saves?: boolean; letter?: string; trace?: boolean } => {
     try {
-      const j = JSON.parse(readFileSync(stateFile, 'utf8')) as { on?: unknown; auto?: unknown; crashed?: unknown; stops?: unknown; saves?: unknown; letter?: unknown }
-      return { stops: Array.isArray(j.stops) ? j.stops.filter((t): t is string => typeof t === 'string') : undefined, letter: typeof j.letter === 'string' ? j.letter : undefined, saves: typeof j.saves === 'boolean' ? j.saves : undefined, crashed: typeof j.crashed === 'string' ? j.crashed : undefined, on: typeof j.on === 'boolean' ? j.on : undefined, auto: typeof j.auto === 'boolean' ? j.auto : undefined }
+      const j = JSON.parse(readFileSync(stateFile, 'utf8')) as { on?: unknown; auto?: unknown; crashed?: unknown; stops?: unknown; saves?: unknown; letter?: unknown; trace?: unknown }
+      return { stops: Array.isArray(j.stops) ? j.stops.filter((t): t is string => typeof t === 'string') : undefined, letter: typeof j.letter === 'string' ? j.letter : undefined, saves: typeof j.saves === 'boolean' ? j.saves : undefined, trace: j.trace === true ? true : undefined, crashed: typeof j.crashed === 'string' ? j.crashed : undefined, on: typeof j.on === 'boolean' ? j.on : undefined, auto: typeof j.auto === 'boolean' ? j.auto : undefined }
     } catch {
       return {}
     }

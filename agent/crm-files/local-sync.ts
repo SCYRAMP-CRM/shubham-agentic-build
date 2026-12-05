@@ -296,7 +296,7 @@ export function createLocalSync(o: LocalSyncOptions): LocalSync {
     const abs = (rel: string) => path.join(root, ...rel.split('/'))
     const { scan: local, ignores, names } = await scan(root)
     const matcher = createMatcher(buildRulesByFolder(ignores, { defaults: true }))
-    const ignored = (rel: string, isDir: boolean) => isSideName(baseOf(rel)) || matcher.isIgnored(rel, isDir)
+    const ignored = (rel: string, isDir: boolean) => (!isDir && isSideName(baseOf(rel))) || matcher.isIgnored(rel, isDir) // F-423: a folder is never a side name
     const busy = (rel: string) => {
       const n = baseOf(rel)
       const here = names.get(key(dirOf(rel)))
