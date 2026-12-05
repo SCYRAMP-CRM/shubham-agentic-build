@@ -11,6 +11,7 @@ import { CrmFilesError, type CrmFilesService } from './service.ts'
 import type { CrmUploads } from './uploads.ts'
 import type { LocalSync } from './local-sync.ts'
 import type { SyncLog } from './sync-log.ts'
+import type { CloudControl } from './cloud-folder/control.ts'
 
 // F-126: the CRM files routes for the page, mounted at /agent-api/agentic/crm-files (shared/crm-files.ts says what each one takes and gives).
 // Every route is a "raw" one so the errors carry their `code` and bytes are streamed, never held whole. The guard (x-sad-token, no foreign Origin) is api.ts's, before any of this runs.
@@ -112,6 +113,12 @@ const METHODS: Record<string, string[]> = {
   'sync/open': ['POST'],
   // F-408: the Users folder's setting "Users files: Open | Locked" (the owner's, like the other settings of this PC's drive).
   'users/settings': ['GET', 'POST'],
+  // F-420: the CRM Files folder in File Explorer (cloud-folder/control.ts): how it stands, the owner's switch and folder, and the one button for a registration left behind.
+  cloud: ['GET'],
+  'cloud/settings': ['POST'],
+  'cloud/remove-stale': ['POST'],
+  // F-420 phase 2: "Try again" for files of the folder that wait or did not go up
+  'cloud/retry': ['POST'],
 }
 
 /** od0b1: the uploads in parts (there only when the agent holds them: uploads.ts). */
@@ -203,8 +210,10 @@ export interface CrmUsersControl {
 
 /** What a person who is not the first owner is told when they change the Users setting (403, code admin-only). */
 export const USERS_SETTING_OWNER_ONLY = 'Only the first owner of this app may change "Users files: Open | Locked". It is this PC\'s setting.'
+/** F-420: the same for the CRM Files folder in File Explorer (it writes Windows' registry entry for the folder, so it is the first owner's alone). */
+export const CLOUD_SETTING_OWNER_ONLY = 'Only the first owner of this app may change the CRM Files folder in File Explorer. It is this PC\'s setting.'
 
-export function crmFilesMount(pcSvc: CrmFilesService, uploads?: CrmUploads, sync?: LocalSync, staff?: CrmFilesStaff, usersControl?: CrmUsersControl, auth?: Auth): ApiMount {
+export function crmFilesMount(pcSvc: CrmFilesService, uploads?: CrmUploads, sync?: LocalSync, staff?: CrmFilesStaff, usersControl?: CrmUsersControl, auth?: Auth, cloud?: CloudControl): ApiMount {
   return {
     prefix: CRM_FILES_PREFIX,
     // Order oc186: open to any signed-in person (api.ts still refuses a logged-out page); the owner-only names are refused in the handler below.
@@ -271,6 +280,30 @@ export function crmFilesMount(pcSvc: CrmFilesService, uploads?: CrmUploads, sync
               }
               const view: CrmUsersSettings = { files: usersControl.files(), on: usersControl.on(), crm: svc.users?.supported() ?? null }
               return send(res, 200, view)
+            }
+            case 'cloud':
+            case 'cloud/settings':
+            case 'cloud/remove-stale':
+            case 'cloud/retry': {
+              // F-420: owner only (none of these is a STAFF_NAME, so another signed-in person is refused above). A change (POST) takes the users/settings guard: a signed-in PERSON who is
+              // an administrator AND the first owner; a machine caller (a chat that reads the app's token), a chat key, a second owner and a member are refused. Reading it (GET) is as before.
+              if (!cloud) throw new CrmFilesError(404, 'notfound', 'This agent has no CRM Files folder for File Explorer.')
+              if (method === 'POST') {
+                const human = requireCrmHuman(auth, req, true)
+                if (!auth?.isFirstOwner(human)) return send(res, 403, { error: CLOUD_SETTING_OWNER_ONLY, code: 'admin-only' })
+              }
+              if (name === 'cloud') return send(res, 200, cloud.status())
+              if (name === 'cloud/remove-stale') return send(res, 200, await cloud.removeStale())
+              const b = await readJson(req)
+              if (name === 'cloud/retry') {
+                if (b.rel !== undefined && typeof b.rel !== 'string') throw new CrmFilesError(400, 'failed', 'rel must be a path inside the folder, or left out for all.')
+                return send(res, 200, await cloud.retry(typeof b.rel === 'string' && b.rel ? b.rel : undefined))
+              }
+              if (b.offMode !== undefined && b.offMode !== 'remove-copies' && b.offMode !== 'keep-files') throw new CrmFilesError(400, 'failed', 'offMode must be remove-copies or keep-files.')
+              if (b.on !== undefined && typeof b.on !== 'boolean') throw new CrmFilesError(400, 'failed', 'on must be true or false.')
+              if (b.folder !== undefined && b.folder !== null && typeof b.folder !== 'string') throw new CrmFilesError(400, 'failed', 'folder must be a text (a full path), or empty for the default.')
+              if (b.on === undefined && b.folder === undefined && b.offMode === undefined) throw new CrmFilesError(400, 'failed', 'on, folder or offMode is needed.')
+              return send(res, 200, await cloud.setSettings({ on: b.on as boolean | undefined, folder: b.folder as string | null | undefined, offMode: b.offMode as 'remove-copies' | 'keep-files' | undefined }))
             }
             case 'children': {
               const r = await svc.children(url.searchParams.get('id') || 'root')

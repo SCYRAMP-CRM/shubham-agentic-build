@@ -1,1 +1,0 @@
-import{i as e}from"./navigation-B0--lo5O.js";function t(){e(`/wpages`)}export{t as default};

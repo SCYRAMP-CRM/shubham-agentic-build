@@ -18,6 +18,7 @@ import { createPinsHost, type PinsHost } from './pins-host.ts'
 import { createLocalSync, type LocalSync } from './local-sync.ts'
 import { createByteCache } from './byte-cache.ts'
 import { createSyncLog, createSyncLogs, type SyncLogs } from './sync-log.ts'
+import { createCloudControl } from './cloud-folder/control.ts'
 
 // F-126: the CRM files module of the agent: the tree and its changes (service.ts), the page's routes (routes.ts), and the mount of this PC. On Windows the mount is crm-fs.exe through
 // WinFsp (mount-win.ts); on Linux the Linux agent brings its own driver (a loopback WebDAV that GNOME's gvfs mounts) and passes it in as `mountDriver`; anywhere else it says it is not
@@ -157,6 +158,9 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
   uploadsRef = uploads
   // oe86a: the CRM files as a plain folder on this PC (%USERPROFILE%\CRM Files, ~/CRM-Drive), kept in step both ways while the agent runs; beside the mounted drive, not instead of it.
   const sync = createLocalSync({ dir: o.dir, service: () => serviceRef, signedIn: () => client.session().signedIn, keep: () => pinsRef, openFolder: openFolderHere, log: o.log })
+  // F-420: the CRM Files folder in File Explorer (cloud-folder/), OFF unless the owner turns it on (crm-cloud-folder.json). Separate from the synced folder above and from the drive; while it
+  // is off only its setting file is read: its worker and Windows' calls are loaded when it is turned on.
+  const cloud = createCloudControl({ dir: o.dir, root: o.root, service: () => serviceRef, pins: () => pinsRef, signedIn: () => client.session().signedIn, log: o.log, autoStart: o.autoStart })
   // Order oc186 (slice 2): a signed-in person who is not the owner reads and changes the CRM files with THEIR OWN CRM session, so the CRM decides what they see.
   // Each person gets a service of their own (its listing caches are theirs alone); the PC's local things (the drive, the spool, the copies kept here, the uploads, the synced folder) stay the owner's.
   const staffs = new Map<string, { cookie: string; service: CrmFilesService }>()
@@ -187,7 +191,7 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
     service,
     uploads,
     sync,
-    mount: crmFilesMount(service, uploads, sync, staff, usersControl, o.auth),
+    mount: crmFilesMount(service, uploads, sync, staff, usersControl, o.auth, cloud),
     syncLogs: personLogs,
     staff,
     resume: async () => {
@@ -200,6 +204,8 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
         if (o.autoStart === false || (o.autoStart === undefined && process.env.NODE_TEST_CONTEXT)) return
         // oe86a: the synced folder comes up by itself (never in a test run: it is this PC's real home folder), side by side with the drive.
         void sync.start().catch(e => o.log?.warn(`crm sync: could not start (${e instanceof Error ? e.message : String(e)})`))
+        // F-420: the CRM Files folder in File Explorer comes up when it is on (never in a test run, the same rule), side by side with the drive.
+        void cloud.resume().catch(e => o.log?.warn(`cloud folder: could not start (${e instanceof Error ? e.message : String(e)})`))
         await (win ?? o.mountDriver)?.resume?.()
       } finally {
         await going
@@ -210,10 +216,13 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
       // below can wait for a part or a send still in flight, and the agent may exit before they are done, and a marker left behind is read at the next start as a crash that switches the drive off.
       const driveClosing = (async () => (win ?? o.mountDriver)?.close?.())()
       driveClosing.catch(() => undefined)
+      // F-420: the same for the CRM Files folder in File Explorer: its marker goes at once (synchronously, inside close), the worker is waited for below.
+      const cloudClosing = cloud.close().catch(() => undefined)
       await sync.close().catch(() => undefined)
       await uploads.close().catch(() => undefined)
       await pins.close().catch(() => undefined)
       await service.spool?.close().catch(() => undefined)
+      await cloudClosing
       syncLog.close()
       personLogs.closeAll()
       await driveClosing
