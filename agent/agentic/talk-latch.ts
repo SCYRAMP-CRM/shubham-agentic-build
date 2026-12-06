@@ -74,6 +74,14 @@ export const LATCH_CLASSES: Readonly<Record<string, LatchClass>> = {
   // Harmless writes: his notes and the app's memory (a task is never deleted on spoken words: see latchVerdict).
   task_add: 'note',
   task_update: 'note',
+  // F-336: agent tasks: listing is a read; making, submitting and deciding act on other agents' work, so a spoken order he did not tap refuses them.
+  agent_task_list: 'read',
+  // F-337: recalling agent memory is a read; adding to it is as harmless as a floor note (the server refuses a secret and merges a repeat; it never acts).
+  agent_memory_recall: 'read',
+  agent_memory_add: 'note',
+  agent_task_create: 'refuse',
+  agent_task_submit: 'refuse',
+  agent_task_decide: 'refuse',
   memory_save: 'note',
   // F-309 N1: a note to the agent's notebook is as harmless as a floor note (the server saves it, merges it or holds it for the owner; it never acts).
   notebook_add: 'note',
@@ -103,6 +111,8 @@ export const LATCH_CLASSES: Readonly<Record<string, LatchClass>> = {
   app_stop_chat: 'refuse',
   app_set_effort: 'refuse',
   agent_hire: 'refuse',
+  agent_rename: 'refuse',
+  agent_set_home: 'refuse',
   browser_open: 'refuse',
   ssh_open: 'refuse',
   ssh_type: 'refuse',

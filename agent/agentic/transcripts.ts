@@ -32,6 +32,31 @@ export function transcriptInfo(cwd: string, sessionId: string, projectsDir = cla
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 
+/** How much of a transcript's start findTranscriptCwd looks at for the folder claude wrote into its lines: its first 256 K characters (as it always did). */
+const CWD_CHARS = 256 * 1024
+/** Bytes enough for them whatever the text: a UTF-16 unit takes at most 3 bytes of UTF-8 (a 4-byte character is two units), so 3 x CWD_CHARS bytes hold CWD_CHARS units; 4 x is read. */
+const CWD_BYTES = 1024 * 1024
+
+/**
+ * The first `bytes` of a file as text, and nothing else of it read: a whole transcript is hundreds of MB (one read of 349 MB held the agent's loop for 3.0 s), and
+ * past 536,870,888 characters Node refuses to make it a string at all. A multi-byte character cut at the end shows as U+FFFD: in the last, partial line.
+ */
+function readHead(file: string, bytes: number): string {
+  const fd = openSync(file, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(bytes)
+    let got = 0
+    while (got < bytes) {
+      const n = readSync(fd, buf, got, bytes - got, got)
+      if (n <= 0) break
+      got += n
+    }
+    return buf.toString('utf8', 0, got)
+  } finally {
+    closeSync(fd)
+  }
+}
+
 /**
  * The folder a conversation was held in, when its transcript is in some other project folder
  * than the one asked about (the floor's folder changed since): claude writes the cwd into its
@@ -49,7 +74,7 @@ export function findTranscriptCwd(sessionId: string, projectsDir = claudeProject
     if (!existsSync(file)) continue
     let head: string
     try {
-      head = readFileSync(file, 'utf8').slice(0, 256 * 1024)
+      head = readHead(file, CWD_BYTES).slice(0, CWD_CHARS)
     } catch {
       continue
     }

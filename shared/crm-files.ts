@@ -244,10 +244,15 @@ export interface CrmMountStatus {
   problem?: CrmDriveProblem | null
   /** A calm, non-blocking line (the drive is up or coming up): for example "The app was stopped while the drive was up last time; the drive was started again." Null when there is nothing to say. */
   notice?: string | null
+  /**
+   * F-436 (Linux, method 'fuse' only; optional, additive): whether the control socket the Thunar / GNOME Files items talk to is up: 'on', 'failed' (the folder works, the items cannot ask) or 'off'. Left out where the
+   * drive is not the FUSE folder.
+   */
+  adapters?: 'on' | 'off' | 'failed'
 }
 
 /** F-418: how the CRM drive is made on a PC. The OS decides. */
-export type CrmMethod = 'in-app' | 'webdav' | 'none' | 'program'
+export type CrmMethod = 'in-app' | 'webdav' | 'none' | 'program' | 'fuse'
 
 /**
  * F-418: the ONE fix offered for a problem, and what the page does for each (the routes exist already):
@@ -287,6 +292,7 @@ export const CRM_METHOD_NAMES: Record<CrmMethod, string> = {
   webdav: "WebDAV (the app's own WebDAV server, mounted by this PC's file manager)",
   none: 'No CRM drive on this PC',
   program: 'The CRM drive program (set by hand in config.json)',
+  fuse: 'FUSE folder (the CRM files as a read-only folder served by the app itself; set by hand in config.json)',
 }
 
 /** The label of each fix's button. */

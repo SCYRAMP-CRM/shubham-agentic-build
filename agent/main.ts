@@ -91,7 +91,7 @@ import { createPorts, DEFAULT_GATE_PORT } from './ports/index.ts'
 import { scannersFor } from './ports/scan.ts'
 import { createStable } from './ports/stable.ts'
 import { createLinuxMount } from './crm-files/mount-linux.ts'
-import type { CrmFilesService } from './crm-files/service.ts'
+import type { CrmFilesService, MountDriver } from './crm-files/service.ts'
 
 // The device agent (agent/SPEC.md): `npm run agent [-- --role hub|member]`.
 //   hub:    supervises hbbs/hbbr, registers with hbbs, listens for members on its LAN and
@@ -125,6 +125,12 @@ const isTailnetAddress = (a: string) => {
   const ip = a.replace(/^::ffff:/, '')
   return inCidr(ip, '100.64.0.0/10') || ip === '127.0.0.1' || ip === '::1'
 }
+
+/**
+ * F-436 (Linux, "fuse" only): drops the FUSE folder's "served" marker NOW and synchronously. Set in startAgent the moment the drive is chosen (not on the Agent object, which exists only after startAgent returns,
+ * about 25 s into a start): the shutdown calls it first of all, before its exit watchdog is armed, so a stop signal during a start or a hung stop cannot leave a marker that the next start counts as a crash.
+ */
+let dropCrmFolderMarkerNow: (() => void) | undefined
 
 export interface Agent {
   state(): AgentState
@@ -357,7 +363,38 @@ export async function startAgent(config: Config, log: Logger = rootLog, extras: 
   // F-097's Common Drive was removed on Shubham's order (10 Nov 2026): nothing starts it, and its folder and settings stay on disk untouched.
   // F-126 (Linux): the CRM files in GNOME Files, through a WebDAV listener of this agent's own user that gvfs mounts. Windows keeps its WinFsp drive (left out here).
   let crmFilesService: CrmFilesService | null = null
-  const crmFilesLinux = process.platform === 'linux' && extras.agents !== false ? createLinuxMount({ dir: path.join(paths.agent, 'agentic'), service: () => crmFilesService, log: log.child('crm-drive') }) : undefined
+  const crmFilesGvfs = process.platform === 'linux' && extras.agents !== false ? createLinuxMount({ dir: path.join(paths.agent, 'agentic'), service: () => crmFilesService, log: log.child('crm-drive') }) : undefined
+  // F-436 (Linux): config.json "crmLinuxFolder": "fuse" (hand-edited, OFF unless chosen) runs a read-only FUSE folder served by the app instead of the gvfs drive above; a crash falls back to the gvfs drive,
+  // never touching the CRM (agent/crm-files/linux-folder/mount-driver.ts). Loaded only then: nothing of it is imported on Windows or when the setting is off.
+  let crmFilesLinux: (MountDriver & { resume?(): Promise<void>; close?(): Promise<void> }) | undefined = crmFilesGvfs
+  if (config.crmLinuxFolderNote) log.error(config.crmLinuxFolderNote)
+  if (crmFilesGvfs && config.crmLinuxFolder === 'fuse') {
+    // W1 (Agent 14's wiring read): the key is documented as never taking the agent down, so a load error or a throw while the FUSE folder is set up is ONE error line and the gvfs drive stays
+    try {
+      const { chooseLinuxDrive } = await import('./crm-files/linux-folder/mount-driver.ts')
+      const chosen = chooseLinuxDrive({
+        setting: 'fuse',
+        gvfs: crmFilesGvfs,
+        service: () => crmFilesService,
+        stateDir: path.join(paths.agent, 'agentic'),
+        home: os.homedir(),
+        root: path.resolve(import.meta.dirname, '..'),
+        path: config.crmLinuxFolderPath,
+        // T3: what was chosen, so that only a CHANGE of the setting clears the breaker's counted stops
+        settingKey: `${config.crmLinuxFolder}|${config.crmLinuxFolderPath ?? ''}`,
+        log: log.child('crm-drive'),
+      })
+      crmFilesLinux = chosen.driver
+      // T4: set at once, here, not on the Agent object (which exists only after startAgent returns): a stop signal during the start still finds it
+      if (chosen.fuse) {
+        const fuse = chosen.fuse
+        dropCrmFolderMarkerNow = () => fuse.dropMarker()
+      }
+    } catch (e) {
+      log.error(`crm drive: the FUSE folder could not be set up (${e instanceof Error ? e.message : String(e)}); the gvfs drive is used`)
+      crmFilesLinux = crmFilesGvfs
+    }
+  }
   // F-134: Codex on this PC runs on the Codex subscription the CRM gives the person signed in here (their CRM session, the one F-007 keeps). Off until Settings › Chats turns it on.
   const codex = extras.agents === false
     ? null
@@ -1442,6 +1479,8 @@ if (import.meta.main) {
     // A second Ctrl+C: don't wait any longer.
     if (exiting) process.exit(1)
     exiting = true
+    // F-436 (Agent 14, H2): the FUSE folder's "served" marker goes at the very START of a shutdown, before the exit watchdog below can kill a stop that hangs: a marker left behind is counted at the next start as a stop of the app
+    dropCrmFolderMarkerNow?.()
     log.info(`stopping: ${why}`)
     // Under Start.cmd or the guard, a stop that hangs where nothing in here can run any more is ended
     // from outside with the same code, so an update still runs and the app starts again.

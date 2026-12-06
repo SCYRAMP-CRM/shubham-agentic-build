@@ -49,6 +49,16 @@ export interface ConfigFile {
    * values). Every other key stays strict: a wrong one still refuses to start. Never written back (a rewrite of config.json drops the typo with it).
    */
   crmDriveMethodNote?: string
+  /**
+   * F-436 (Linux only): how the CRM files appear in the file manager: "gvfs" (also a missing key: the old way, the app's WebDAV server mounted by GNOME's gvfs) or "fuse" (a real read-only FUSE folder
+   * served by the app itself, with status marks and the Thunar / GNOME Files items). Hand-edited only: no page or route sets it, nothing switches by itself, and a crash of the FUSE folder falls back to
+   * "gvfs" (agent/crm-files/linux-folder/mount-driver.ts). Read at the agent's start. Windows and Mac ignore it.
+   */
+  crmLinuxFolder?: 'gvfs' | 'fuse'
+  /** F-436: where the FUSE folder is mounted (an absolute path; left out: "~/CRM Files (<drive name>)"). Only read when crmLinuxFolder is "fuse". */
+  crmLinuxFolderPath?: string
+  /** F-436: NOT a stored key: set by the reader when "crmLinuxFolder" or "crmLinuxFolderPath" held a wrong value (it is ignored and this says so, like crmDriveMethodNote). */
+  crmLinuxFolderNote?: string
 }
 
 /** Stable ports (order od91f): `on` = this PC answers on its stable ports, `share` = also on Tailscale; the four ports come all together or not at all. */
@@ -83,6 +93,7 @@ export interface StatePaths {
   /**
    * Where hbbs.exe and hbbr.exe live: always %LOCALAPPDATA%\shubham-agentic\rustdesk-server,
    * even under SAD_HOME, because every new exe path is a new Windows Firewall prompt and rule.
+   * Linux (hbbs and hbbr, no .exe): $XDG_DATA_HOME or ~/.local/share, then shubham-agentic/rustdesk-server.
    */
   rustdeskServerBin: string
   /**
@@ -235,6 +246,15 @@ function validate(raw: unknown, file: string): ConfigFile {
     if (CRM_DRIVE_METHOD_SETTINGS.includes(raw.crmDriveMethod as CrmDriveMethodSetting)) out.crmDriveMethod = raw.crmDriveMethod as CrmDriveMethodSetting
     else out.crmDriveMethodNote = `${file}: "crmDriveMethod" must be ${CRM_DRIVE_METHOD_SETTINGS.map(m => `"${m}"`).join(', ')}, not ${JSON.stringify(raw.crmDriveMethod)}. It is ignored: the in-app drive is used. Fix the file and restart the app.`
   }
+  if (raw.crmLinuxFolder !== undefined) {
+    // F-436: like crmDriveMethod, a hand-edited key that never takes the agent down: a wrong value is ignored (the old gvfs drive is used) and told
+    if (raw.crmLinuxFolder === 'gvfs' || raw.crmLinuxFolder === 'fuse') out.crmLinuxFolder = raw.crmLinuxFolder
+    else out.crmLinuxFolderNote = `${file}: "crmLinuxFolder" must be "gvfs" or "fuse", not ${JSON.stringify(raw.crmLinuxFolder)}. It is ignored: the old gvfs drive is used. Fix the file and restart the app.`
+  }
+  if (raw.crmLinuxFolderPath !== undefined) {
+    if (typeof raw.crmLinuxFolderPath === 'string' && raw.crmLinuxFolderPath.startsWith('/') && !/[\0\r\n]/.test(raw.crmLinuxFolderPath)) out.crmLinuxFolderPath = raw.crmLinuxFolderPath
+    else out.crmLinuxFolderNote = `${out.crmLinuxFolderNote ? `${out.crmLinuxFolderNote} ` : ''}${file}: "crmLinuxFolderPath" must be a full path starting with "/", not ${JSON.stringify(raw.crmLinuxFolderPath)}. It is ignored: the default folder is used.`
+  }
   if (raw.stablePorts !== undefined) {
     const s = raw.stablePorts
     if (!isObject(s)) throw bad('stablePorts', 'an object')
@@ -341,8 +361,10 @@ export function loadConfig(opts: LoadOptions = {}): Config {
   const role = opts.argv ? roleFromArgs(opts.argv) : null
   if (role && role !== file.role) {
     const note = file.crmDriveMethodNote
+    const folderNote = file.crmLinuxFolderNote
     file = writeConfigFile(paths, { ...file, role })
     if (note) file = { ...file, crmDriveMethodNote: note } // the typo is not written back, but this start still tells about it
+    if (folderNote) file = { ...file, crmLinuxFolderNote: folderNote }
   }
   return withOverrides(file, paths, env)
 }

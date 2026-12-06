@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -9,18 +9,24 @@ import type { ServerStatus } from '../../shared/agent-api.ts'
 import { statePaths, type Ports, type StatePaths } from '../config.ts'
 import { dailyFile, log as rootLog, type DailyFile, type Logger } from '../log.ts'
 import { primaryLan } from '../net.ts'
+import { stopStale, type StaleOptions } from './stale-servers.ts'
+import { listZip, readZipEntry } from './zip-read.ts'
 
 // The hub's RustDesk servers: unmodified hbbs and hbbr 1.1.16, fetched sha256-pinned and
 // supervised as child processes (agent/SPEC.md › hbbs/hbbr). Source references are to
 // rustdesk-server 1.1.16 (design/features/F-004-research-round2.json).
+// Windows runs hbbs.exe / hbbr.exe from the windows zip (unpacked with tar.exe); LINUX (x86_64) runs hbbs / hbbr from rustdesk-server-linux-amd64.zip (unpacked by agent/hub/zip-read.ts, no tool
+// needed), and stops leftovers of an agent that died hard (agent/hub/stale-servers.ts), because Linux has no job object that kills the children with the agent. Other systems: no pinned build, said in words.
 
 export interface Release {
   version: string
   url: string
   size: number
   sha256: string
-  /** The two exes we take from the zip, with their sizes. */
-  exes: Record<'hbbs.exe' | 'hbbr.exe', number>
+  /** The two programs we take from the zip, by the name they get in the folder (hbbs.exe / hbbr.exe on Windows, hbbs / hbbr on Linux), with their sizes. */
+  exes: Record<string, number>
+  /** Where each one is INSIDE the zip when the zip has a fixed layout (Linux: amd64/hbbs). Without it the zip is searched by file name (Windows). */
+  entries?: Record<string, string>
 }
 
 export const RELEASE: Release = {
@@ -31,6 +37,26 @@ export const RELEASE: Release = {
   exes: { 'hbbs.exe': 7_094_784, 'hbbr.exe': 2_905_088 },
 }
 
+/** The Linux x86_64 build of the same release: 6,013,895 bytes. The sha256 was taken with sha256sum of the downloaded file and equals the digest GitHub itself lists for the asset (6 Dec 2026). */
+export const RELEASE_LINUX_X64: Release = {
+  version: '1.1.16',
+  url: 'https://github.com/rustdesk/rustdesk-server/releases/download/1.1.16/rustdesk-server-linux-amd64.zip',
+  size: 6_013_895,
+  sha256: '0565c41affe6c3f409b0bddfaf5a24ccbf3f64f5f8e3fec250b69a0d5f6bdbcf',
+  exes: { hbbs: 9_678_448, hbbr: 3_372_192 },
+  entries: { hbbs: 'amd64/hbbs', hbbr: 'amd64/hbbr' },
+}
+
+/** The pinned build for a system, or an error in words: nothing else is ever downloaded. */
+export function releaseFor(platform: NodeJS.Platform = process.platform, arch: string = process.arch): Release {
+  if (platform === 'win32' && arch === 'x64') return RELEASE
+  if (platform === 'linux' && arch === 'x64') return RELEASE_LINUX_X64
+  throw new Error(`There is no pinned rustdesk-server ${RELEASE.version} build for ${platform}/${arch}: only Windows x64 and Linux x64 have one.`)
+}
+
+/** The file name of hbbs or hbbr on a system. */
+export const exeName = (name: 'hbbs' | 'hbbr', platform: NodeJS.Platform = process.platform): string => (platform === 'win32' ? `${name}.exe` : name)
+
 const TAR = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
 const run = promisify(execFile)
 
@@ -38,13 +64,16 @@ const run = promisify(execFile)
 // Fetch
 
 export interface EnsureOptions {
-  /** Where hbbs.exe and hbbr.exe go. Default: the canonical %LOCALAPPDATA%\shubham-agentic\rustdesk-server. */
+  /** Where hbbs and hbbr go. Default: the canonical rustdesk-server folder of the app (%LOCALAPPDATA%\shubham-agentic\rustdesk-server, or ~/.local/share/shubham-agentic/rustdesk-server). */
   dir?: string
   /** A local copy of the release zip, used instead of downloading. It is checked the same way. */
   zip?: string
   log?: Logger
   /** Tests: another pin (a small fake zip). */
   release?: Release
+  /** Tests: act as another system (the pinned build, the names and the way the zip is unpacked follow it). Default: this one. */
+  platform?: NodeJS.Platform
+  arch?: string
 }
 
 export interface Binaries {
@@ -94,41 +123,63 @@ function findFile(root: string, name: string): string | null {
 }
 
 /**
- * Makes sure hbbs.exe and hbbr.exe are in `dir` (npm run setup:hub). Skips when both are there
+ * Makes sure hbbs and hbbr (hbbs.exe and hbbr.exe on Windows) are in `dir` (npm run setup:hub). Skips when both are there
  * with the right sizes; otherwise downloads the pinned zip, refuses it on any size or sha256
- * mismatch, extracts it with Windows' tar.exe in a temp folder and copies the two exes over.
+ * mismatch, takes the two programs out (Windows: tar.exe in a temp folder; Linux: agent/hub/zip-read.ts,
+ * no tool) and puts them in `dir`, executable on Linux.
  */
 export async function ensureBinaries(opts: EnsureOptions = {}): Promise<Binaries> {
-  const release = opts.release ?? RELEASE
+  const platform = opts.platform ?? process.platform
+  const release = opts.release ?? releaseFor(platform, opts.arch)
   const log = opts.log ?? rootLog.child('setup')
   const dir = opts.dir ?? statePaths().rustdeskServerBin
-  const out = { dir, hbbs: path.join(dir, 'hbbs.exe'), hbbr: path.join(dir, 'hbbr.exe') }
+  const out = { dir, hbbs: path.join(dir, exeName('hbbs', platform)), hbbr: path.join(dir, exeName('hbbr', platform)) }
   if (hasExes(dir, release)) return { ...out, fetched: false }
 
   const data = opts.zip ? readFileSync(opts.zip) : await download(release, log)
   checkZip(data, release, opts.zip ?? 'the download')
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'sad-rustdesk-server-'))
   try {
-    const zip = path.join(tmp, 'server.zip')
-    const extracted = path.join(tmp, 'x')
-    writeFileSync(zip, data)
-    mkdirSync(extracted)
-    await run(TAR, ['-xf', zip, '-C', extracted], { windowsHide: true })
+    // Every file is first made in the temp folder or in memory and checked there; only then does anything go to `dir`.
+    const staged: Array<[name: string, from: string]> = []
+    if (platform === 'win32') {
+      const zip = path.join(tmp, 'server.zip')
+      const extracted = path.join(tmp, 'x')
+      writeFileSync(zip, data)
+      mkdirSync(extracted)
+      await run(TAR, ['-xf', zip, '-C', extracted], { windowsHide: true })
+      for (const [name, size] of Object.entries(release.exes)) {
+        const found = findFile(extracted, name)
+        if (!found) throw new Error(`${name} is not in the rustdesk-server ${release.version} zip`)
+        const actual = statSync(found).size
+        if (actual !== size) throw new Error(`${name} in the zip is ${actual} bytes, expected ${size}`)
+        staged.push([name, found])
+      }
+    } else {
+      const entries = listZip(data)
+      for (const [name, size] of Object.entries(release.exes)) {
+        const inside = release.entries?.[name] ?? name
+        const entry = entries.find(e => e.name === inside)
+        if (!entry) throw new Error(`${name} is not in the rustdesk-server ${release.version} zip`)
+        if (entry.size !== size) throw new Error(`${name} in the zip is ${entry.size} bytes, expected ${size}`)
+        const bytes = readZipEntry(data, entry)
+        const from = path.join(tmp, name)
+        writeFileSync(from, bytes)
+        staged.push([name, from])
+      }
+    }
     mkdirSync(dir, { recursive: true })
-    for (const [name, size] of Object.entries(release.exes)) {
-      const found = findFile(extracted, name)
-      if (!found) throw new Error(`${name} is not in the rustdesk-server ${release.version} zip`)
-      const actual = statSync(found).size
-      if (actual !== size) throw new Error(`${name} in the zip is ${actual} bytes, expected ${size}`)
-      // Copied beside, then renamed: a half-copied exe never has the real name.
+    for (const [name, from] of staged) {
+      // Copied beside, then renamed: a half-copied program never has the real name.
       const dest = path.join(dir, name)
-      copyFileSync(found, `${dest}.part`)
+      copyFileSync(from, `${dest}.part`)
+      if (platform !== 'win32') chmodSync(`${dest}.part`, 0o755)
       renameSync(`${dest}.part`, dest)
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
-  log.info(`hbbs.exe and hbbr.exe ${release.version} verified and copied to ${dir}`)
+  log.info(`${exeName('hbbs', platform)} and ${exeName('hbbr', platform)} ${release.version} verified and copied to ${dir}`)
   return { ...out, fetched: true }
 }
 
@@ -160,7 +211,17 @@ export function hbbsIni(lanAddress: string, hbbrPort: number): string {
  * (hbbr.rs:25-41). DB_URL keeps the db in the working folder instead of RustDesk's own
  * config folder, and RUST_LOG must be in the real env (logging starts before .env is read).
  */
-export function serverEnv(env: Record<string, string | undefined> = process.env): Record<string, string> {
+export function serverEnv(env: Record<string, string | undefined> = process.env, o: { platform?: NodeJS.Platform; home?: string } = {}): Record<string, string> {
+  if ((o.platform ?? process.platform) !== 'win32') {
+    // Linux: the same rule, nothing inherited. HOME is the servers' own working folder, so nothing is read or written in the person's real home; TMPDIR follows the agent's.
+    return {
+      PATH: '/usr/bin:/bin',
+      HOME: o.home ?? env.TMPDIR ?? os.tmpdir(),
+      TMPDIR: env.TMPDIR || os.tmpdir(),
+      DB_URL: 'db_v2.sqlite3',
+      RUST_LOG: 'info',
+    }
+  }
   const systemRoot = env.SystemRoot || 'C:\\Windows'
   const temp = env.TEMP || env.TMP || os.tmpdir()
   return {
@@ -202,12 +263,15 @@ function readPublicKey(dir: string): string | null {
 
 // Windows lets a second socket with SO_REUSEADDR share a port another holds (hbbs's IPv4
 // fallback does that, tcp.rs:226-262), so a busy port could go unnoticed. Check first.
-function tcpPortFree(port: number): Promise<boolean> {
-  return new Promise(resolve => {
-    const server = net.createServer()
-    server.once('error', () => resolve(false))
-    server.listen({ port, host: '::', ipv6Only: false, exclusive: true }, () => server.close(() => resolve(true)))
-  })
+// A PC with IPv6 switched off cannot listen on "::" (EAFNOSUPPORT / EADDRNOTAVAIL): that is not "busy", so it is asked again on 0.0.0.0 (hbbs and hbbr fall back to IPv4 the same way).
+export function tcpPortFree(port: number, create: () => net.Server = () => net.createServer()): Promise<boolean> {
+  const attempt = (host: '::' | '0.0.0.0') =>
+    new Promise<boolean | 'no-ipv6'>(resolve => {
+      const server = create()
+      server.once('error', (e: NodeJS.ErrnoException) => resolve(host === '::' && (e.code === 'EAFNOSUPPORT' || e.code === 'EADDRNOTAVAIL') ? 'no-ipv6' : false))
+      server.listen(host === '::' ? { port, host, ipv6Only: false, exclusive: true } : { port, host, exclusive: true }, () => server.close(() => resolve(true)))
+    })
+  return attempt('::').then(first => (first === 'no-ipv6' ? attempt('0.0.0.0').then(second => second === true) : first === true))
 }
 
 async function firstBusyPort(ports: number[]): Promise<number | null> {
@@ -267,6 +331,20 @@ export interface ServersOptions {
   timing?: Partial<Timing>
   /** Tests: run this instead of the exe, e.g. [process.execPath, 'fake.ts']; the real flags follow. */
   command?: Partial<Record<Name, string[]>>
+  /** Tests: act as another system (the program names, the environment, the pdeathsig and the leftover search follow it). Default: this one. */
+  platform?: NodeJS.Platform
+  /**
+   * LINUX only: the program that makes a child die with its parent (util-linux `setpriv`, run as `setpriv --pdeathsig SIGKILL -- <program> ...`). Default: found in /usr/bin or /bin when it exists;
+   * null = none (a plain spawn). It is the first of two answers to "an agent killed hard leaves hbbs/hbbr behind", which Windows solves with its job object; the second is the leftover search at start.
+   */
+  pdeathsig?: string | null
+  /** LINUX only: the search for leftover servers of an agent that died hard (agent/hub/stale-servers.ts). false = none; default: on, except when `command` stands in for the programs. */
+  stale?: StaleOptions | false
+}
+
+/** util-linux's setpriv, when this PC has it. */
+export function findSetpriv(exists: (p: string) => boolean = existsSync): string | null {
+  return ['/usr/bin/setpriv', '/bin/setpriv', '/usr/local/bin/setpriv'].find(exists) ?? null
 }
 
 export interface Servers {
@@ -309,8 +387,10 @@ interface Slot {
 export function startServers(cfg: ServersConfig, opts: ServersOptions = {}): Servers {
   const timing: Timing = { ...TIMING, ...opts.timing }
   const log = opts.log ?? rootLog.child('rustdesk-server')
+  const platform = opts.platform ?? process.platform
   const exeDir = opts.exeDir ?? cfg.paths.rustdeskServerBin
   const workDir = opts.workDir ?? cfg.paths.rustdeskServer
+  const pdeathsig = platform === 'linux' ? (opts.pdeathsig !== undefined ? opts.pdeathsig : findSetpriv()) : null
   const logDir = path.join(workDir, 'logs')
   const detectLan = opts.lan ?? (() => primaryLan({ lanAddress: cfg.lanAddress }))
   const waiters = new Set<() => void>()
@@ -364,10 +444,27 @@ export function startServers(cfg: ServersConfig, opts: ServersOptions = {}): Ser
     })
   }
 
+  // LINUX: leftovers of an agent that died hard are stopped (by exact process id, only OUR binary files) before the first start, so their ports are free. Not with stand-in programs: `command` is not a pinned binary.
+  // (null when there is nothing to wait for: the first states are then still set before startServers returns, as main.ts and the tests rely on.)
+  const staleDone: Promise<void> | null =
+    // (by default only when there is a program file to compare with: with no hbbs and no hbbr in the folder there is nothing of ours that could still be running)
+    platform === 'linux' && opts.stale !== false && (opts.stale !== undefined || (!opts.command && [exeName('hbbs', platform), exeName('hbbr', platform)].some(n => existsSync(path.join(exeDir, n)))))
+      ? stopStale({ binaries: [path.join(exeDir, exeName('hbbs', platform)), path.join(exeDir, exeName('hbbr', platform))], ...(opts.stale ?? {}) }).then(
+          found => {
+            for (const f of found) log.warn(`a leftover ${path.basename(f.exe)} (pid ${f.pid}) of an agent that died was ${f.how === 'stopped' ? 'stopped' : f.how === 'killed' ? 'killed' : 'NOT stopped'}`)
+          },
+          e => log.warn(`could not look for leftover servers: ${e instanceof Error ? e.message : String(e)}`),
+        )
+      : null
+
   async function launch(s: Slot) {
     if (stopping || s.child || s.launching) return
     s.launching = true
     try {
+      if (staleDone) {
+        await staleDone
+        if (stopping) return
+      }
       await spawnServer(s)
     } catch (e) {
       // An unwritable working folder, or spawn() refusing outright: a crash like any other.
@@ -378,7 +475,7 @@ export function startServers(cfg: ServersConfig, opts: ServersOptions = {}): Ser
   }
 
   async function spawnServer(s: Slot) {
-    const [file, ...pre] = opts.command?.[s.name] ?? [path.join(exeDir, `${s.name}.exe`)]
+    const [file, ...pre] = opts.command?.[s.name] ?? [path.join(exeDir, exeName(s.name, platform))]
     if (!existsSync(file)) {
       setState(s, 'missing', `${path.basename(file)} is not in ${path.dirname(file)}. Run npm run setup:hub.`)
       later(s, timing.retryMs, () => void launch(s))
@@ -407,15 +504,17 @@ export function startServers(cfg: ServersConfig, opts: ServersOptions = {}): Ser
     }
 
     mkdirSync(workDir, { recursive: true })
-    const child = spawn(file, [...pre, ...args], {
+    // LINUX: `setpriv --pdeathsig SIGKILL -- <program> ...` execs the program (same pid) and asks the kernel to KILL it when the agent's process dies, however it dies.
+    const [exec, execArgs]: [string, string[]] = pdeathsig ? [pdeathsig, ['--pdeathsig', 'SIGKILL', '--', file, ...pre, ...args]] : [file, [...pre, ...args]]
+    const child = spawn(exec, execArgs, {
       cwd: workDir,
-      env: serverEnv(),
+      env: serverEnv(process.env, { platform, home: workDir }),
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     s.child = child
     s.pid = child.pid ?? null
-    if (child.pid) log.info(`${s.name} started (pid ${child.pid}): ${s.name}.exe ${args.join(' ')}`)
+    if (child.pid) log.info(`${s.name} started (pid ${child.pid}): ${exeName(s.name, platform)} ${args.join(' ')}`)
     supervise(s, child)
   }
 

@@ -5,7 +5,13 @@
 // He opens PC control over https almost always (the Server by its tailnet name, and the phone app), and an https page cannot frame plain http. So a
 // desktop served over https on that PC's own tailnet name (tailscale serve there) comes first; plain http by its tailnet address is the fallback,
 // framed only on an http page (the Server's own screen) and otherwise offered as a link with the reason.
-// The VNC password is typed into noVNC's own prompt and never stored, logged or put in a link (noVNC takes ?password=: the app never sets it).
+// If noVNC asks for a VNC password, it is typed into noVNC's own prompt and never stored, logged or put in a link (noVNC takes ?password=: the app never
+// sets it). The Z800's desktop has had no password since 6 Dec 2026 16:04 (Shubham: "Remove the password, keep the desktop"), so the page says "if".
+//
+// Order o226e follow-up (Shubham, 6 Dec 2026 16:12, verbatim: "and instead of open in new tba give a page expand option liek for other pc constorl for
+// windows"): the connected toolbar is [Expand] [Disconnect]. Expand is the app's own full view of the SAME frame (src/pc-control/PcDesktopPanel.tsx:
+// the whole window over the app's bars and the chat, CSS only, so noVNC keeps its connection), the way the Windows Screen tab has one (order oa5ab,
+// src/pages/Remote.tsx). The new-tab link stays only where the frame is not allowed and, small, on the start screen (his rule: the old way stays).
 
 export const PC_DESKTOP_PREFIX = '/pc-desktop'
 /** noVNC's own default port (websockify --web): plain http on the PC's Tailscale address (order o851d on the Z800). */
@@ -77,3 +83,14 @@ export const sameOriginWords = (pcName: string): string =>
 export const DESKTOP_SANDBOX = 'allow-scripts allow-same-origin allow-forms allow-pointer-lock'
 /** No clipboard-read (Lead): reading would let a page served by one PC read the clipboard of the PC you sit at. Writing (copy out) stays. */
 export const DESKTOP_ALLOW = 'clipboard-write; fullscreen'
+
+/** The start screen's sentence (Lead, 6 Dec 2026): true whether or not that desktop has a VNC password. */
+export const DESKTOP_START_WORDS = 'Its own Linux desktop, through noVNC on that PC. Connect only when you choose. If it asks for a VNC password, type it into its own box: this app keeps none.'
+
+/** The words of the in-page full view (order o226e follow-up): the Expand button and what a screen reader says; the way back is an icon alone (it would cover the other desktop's panel), named for a screen reader and by its tooltip, as Remote.tsx's. */
+export const DESKTOP_EXPAND = { label: 'Expand', aria: 'Expand the desktop to the whole window' } as const
+export const DESKTOP_COLLAPSE = { aria: 'Collapse the desktop back into the page (Back or Escape too)', hint: 'Collapse (Back or Escape too)' } as const
+/** The link to noVNC's own page in a new tab, small, on the start screen; and in full where the frame is not allowed. */
+export const DESKTOP_NEW_TAB = 'Open in a new tab'
+/** The mark of the browser-history entry the full view takes, so Back closes it first (shared/back-close.ts). */
+export const DESKTOP_BACK_MARK = '__sadDesktopFull'

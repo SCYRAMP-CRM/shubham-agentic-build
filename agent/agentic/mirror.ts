@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
 // F-021: a session's JSONL, kept the same on the hub's PCs. claude only appends to it, so a
@@ -76,8 +76,45 @@ export function appendAt(file: string, from: number, data: Buffer): AppendResult
   return 'ok'
 }
 
-/** A whole new copy of `file`, written beside it and swapped in at the end (`write` returns the bytes so far). */
-export function replacer(file: string): { write(data: Buffer): number; done(): void; abort(): void } {
+/** How many of a file's `<file>.forked-<time>` copies are kept: the newest. */
+export const KEEP_FORKED = 2
+
+/** The error's code (EPERM, EBUSY ...): the name of what went wrong, never its message (which carries paths). */
+export const errorCode = (e: unknown): string => (e && typeof e === 'object' && typeof (e as { code?: unknown }).code === 'string' ? (e as { code: string }).code : 'unknown')
+
+/** Removes all but the newest KEEP_FORKED of `file`'s `.forked-` copies (their names sort by time); the code of the first one that stayed, else null. */
+function pruneForked(file: string): string | null {
+  let failed: string | null = null
+  try {
+    const prefix = `${path.basename(file)}.forked-`
+    const old = readdirSync(path.dirname(file)).filter(n => n.startsWith(prefix)).sort().slice(0, -KEEP_FORKED)
+    for (const n of old) {
+      try {
+        rmSync(path.join(path.dirname(file), n), { force: true })
+      } catch (e) {
+        failed ??= errorCode(e) // Held: it stays, and the next replace tries it again.
+      }
+    }
+  } catch (e) {
+    failed = errorCode(e)
+  }
+  return failed
+}
+
+/** What a swap did: where the copy it replaced was set aside (null: nothing to set aside, or it could not be), why not (the error's code), and why an older set-aside copy stayed. */
+export interface Swapped {
+  keptAs: string | null
+  keepFailed: string | null
+  pruneFailed: string | null
+}
+
+/**
+ * A whole new copy of `file`, written beside it and swapped in at the end (`write` returns the bytes so far). The copy it replaces is not thrown away: it is
+ * renamed `<file>.forked-<time>` (a rename: no bytes move; claude and the session lists only look at `.jsonl`) and `done` says where, so rows that were written only
+ * here (a fork longer than the far end's) are not lost; the newest KEEP_FORKED are kept. When it can't be set aside, the swap is made without it (`keepFailed` says
+ * why): the copy that stays wrong is worse than one that is not kept. `abort` is best effort: it never throws (a held `.incoming` is overwritten by the next replace).
+ */
+export function replacer(file: string): { write(data: Buffer): number; done(): Swapped; abort(): void } {
   const tmp = `${file}.incoming`
   mkdirSync(path.dirname(file), { recursive: true })
   writeFileSync(tmp, '')
@@ -89,10 +126,37 @@ export function replacer(file: string): { write(data: Buffer): number; done(): v
       return bytes
     },
     done() {
-      renameSync(tmp, file)
+      let keptAs: string | null = null
+      let keepFailed: string | null = null
+      if (sizeOf(file) > 0) {
+        const aside = `${file}.forked-${new Date().toISOString().replace(/[-:.]/g, '')}`
+        try {
+          renameSync(file, aside)
+          keptAs = aside
+        } catch (e) {
+          keepFailed = errorCode(e) // Not set aside (a handle on it, a read-only folder): replaced all the same.
+        }
+      }
+      try {
+        renameSync(tmp, file)
+      } catch (e) {
+        if (keptAs) {
+          try {
+            renameSync(keptAs, file)
+          } catch {
+            // Left where it is; the next pull makes the copy again.
+          }
+        }
+        throw e
+      }
+      return { keptAs, keepFailed, pruneFailed: keptAs ? pruneForked(file) : null }
     },
     abort() {
-      rmSync(tmp, { force: true })
+      try {
+        rmSync(tmp, { force: true })
+      } catch {
+        // Held: the next replace of this file overwrites it.
+      }
     },
   }
 }

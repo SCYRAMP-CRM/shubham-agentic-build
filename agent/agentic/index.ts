@@ -109,6 +109,7 @@ import { createFastHost, type FastHost, type FastDeps } from './fast-host.ts'
 import { createFastPreview, QUICK_PREVIEW_FAULT } from './fast-preview.ts'
 import { createQuickHistory, quickHistoryFile, quickSessionId } from './quick-history.ts'
 import { assistantsForPerson, keepsAssistantHistory, readAssistantHistory, requireSavedAssistant } from './assistant-history.ts'
+import { checkAgentName, nameTaken, pcLabel, renamedForHome } from './home-name.ts'
 import { createAssistantNativeHistory, type AssistantNativeBinding } from './assistant-native-history.ts'
 import { QUICK_HISTORY_NOTICE, type AssistantHistoryIndex, type AssistantHistorySource } from '../../shared/assistant-history.ts'
 import { namesChoice, namesFor, type NamesChoice } from '../../shared/fast-names.ts'
@@ -238,6 +239,13 @@ import { HISTORY_WORDS, type HistoryCode } from '../../shared/goal-history.ts'
 import { NOTE_WORDS, checkGoalNote, type NoteCode } from '../../shared/goal-note.ts'
 import { checkOrderIds } from '../../shared/floor-goal-order.ts'
 import { GoalOrderError, createGoalOrder } from './floor-goal-order.ts'
+import { NOTES_WORDS, NOTE_ID_RE, NOTE_REQUEST_ID_RE } from '../../shared/floor-notes.ts'
+import { FloorNotesError, createFloorNotes } from './floor-notes.ts'
+import { createReminders } from './reminders.ts'
+import { createAgentTasks } from './agent-tasks.ts'
+import { createAgentMemory } from './agent-memory.ts'
+import { RECALL_MAX, lessonFromRejection, type Viewer } from '../../shared/agent-memory.ts'
+import { AGENT_TASK_WHY_WORDS, briefOf, reviewBriefOf, sameRef, type AgentRef, type AgentTask } from '../../shared/agent-tasks.ts'
 import { createCrmReads } from './crm-reads.ts'
 import { createCrmWrite } from './crm-write.ts'
 import { createCrmProxy, type CrmProxy } from './crmproxy.ts'
@@ -271,7 +279,7 @@ import { appDbPasswordProblem } from '../../shared/app-db.ts'
 import { createNotebooks, joinSections, SHARED_WHY } from './memory-notebook.ts'
 import { adminsAreOnlyTheOwner, chatIsShared, chatMemoryPerson, createMemoryPeople, feedFloors, noteFloors, ownProjects, quickMayUseMemory, unfedFloors, type QuickTalker } from './memory-people.ts'
 import { appendAt, createTail, markOf, NO_FILE, sameMark, settled, type FileMark } from './mirror.ts'
-import { answer, pullFrom as pullTranscriptFrom, readLines, request, servePull, writeLine, type LinkPeer } from './roam.ts'
+import { answer, pullFailureOf, pullFrom as pullTranscriptFrom, readLines, request, servePull, writeLine, type LinkPeer } from './roam.ts'
 import {
   claudeProjectsDir,
   copyTranscript,
@@ -328,9 +336,18 @@ export interface AgenticTeamLinks {
 
 /** F-127: tools that live on the Server only: a chat of a floor made on a member PC while the Server was away has no use of them. */
 const NEEDS_SERVER = new Set([
+  'agent_memory_add',
+  'agent_memory_recall',
   'task_add',
   'task_list',
   'task_update',
+  'agent_task_list',
+  'agent_task_create',
+  'agent_task_submit',
+  'agent_task_decide',
+  // F-444: a name and a home PC are the Server's (the hub keeps both), so a chat of a floor made on a PC alone has no use of these two.
+  'agent_rename',
+  'agent_set_home',
   'ui_screen',
   'ui_control',
   'ui_modules',
@@ -378,6 +395,14 @@ const NEEDS_SERVER = new Set([
 
 /** F-118: tools that reach Shubham's own things (his task list, his phone, his WhatsApp, his screen, the app's memory, his CRM sign-in): the owner of the app's chats only. */
 const ADMIN_TOOLS = new Set([
+  // F-337: agent memory (the Shubham Memory page's tools): the owner's chats only.
+  'agent_memory_add',
+  'agent_memory_recall',
+  // F-336: agent tasks (the Shubham Agentic page's tools): the owner's chats only.
+  'agent_task_list',
+  'agent_task_create',
+  'agent_task_submit',
+  'agent_task_decide',
   'crm_whoami',
   'crm_members',
   'crm_goals',
@@ -415,6 +440,9 @@ const ADMIN_TOOLS = new Set([
   // Order o5dc4: the Browser is his, like the PC's screen.
   'browser_open',
   'browser_read',
+  // F-444: an agent's name and its home PC are the owner's to change (agent_rename, agent_set_home).
+  'agent_rename',
+  'agent_set_home',
 ])
 
 /**
@@ -525,6 +553,8 @@ export interface AgenticOptions {
   offlineAfterMs?: number
   /** F-127, tests: how long after a failed joining it is tried again (default 30 s). */
   adoptRetryMs?: number
+  /** Tests: how long a copy-up that failed on this PC's own files (a lock, a full disk) waits before the first new try (default 1 min; it doubles each time up to 30 times this). */
+  copyUpRetryMs?: number
   /** F-118: who is signed in (agent/auth/). Left out (tests), the app is open: every caller may do everything. */
   auth?: Auth
   /** The local API's base URL, http://127.0.0.1:<port>/agent-api (read when a chat starts). */
@@ -590,6 +620,8 @@ export interface AgenticOptions {
   goalFloorsTest?: { readText?: (file: string) => string | null }
   /** F-334 addendum, TESTS ONLY (main.ts never sets it): what reads the goal order file, so a test can count its reads. */
   goalOrderTest?: { readText?: (file: string) => string | null }
+  /** F-447, TESTS ONLY (main.ts never sets it): what reads the floor notes file, so a test can count its reads. */
+  floorNotesTest?: { readText?: (file: string) => string | null }
   /** F-078: the heartbeat's timer runs unless this is false (tests) or SAD_HEARTBEAT=0 (the way it was). */
   heartbeat?: boolean
   /** F-083: the watchdog's checks run in the heartbeat's beat unless this is false (tests) or SAD_WATCHDOG=0 (the way it was). */
@@ -1177,7 +1209,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
     if (mode() === 'member') return
     emit({ t: 'floors', floors: hubFloors.list() })
     pushState()
-  }, { executionAuthority, defaultEngine: () => defaultsNow().engine ?? '', executionDefaults: () => defaultsNow(), switchConversation: carryConversation, validateCodexThread: (f, a, t) => assertCodexThreadAvailable(allFloors(), f, a, t), events: recordFloorEvent,
+  }, { note: line => log?.info(line), executionAuthority, defaultEngine: () => defaultsNow().engine ?? '', executionDefaults: () => defaultsNow(), switchConversation: carryConversation, validateCodexThread: (f, a, t) => assertCodexThreadAvailable(allFloors(), f, a, t), events: recordFloorEvent,
     // F-127: a member's floor arrives whole (its chats, their content), but only the people this hub already lists keep their place in it (floors.ts adopt): an
     // administrator, someone Settings › Access lets use Agents, or someone already on one of its floors. Always on: with no sign-in wired (a test) nobody can be
     // verified, so nobody is `allowed` and only the owner and the people already on its floors keep a place; a lapsed session changes none of these inputs.
@@ -1191,7 +1223,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
   // the hub's and a PC alone's is the usual one.
   const localFloors = createFloorStore(path.join(o.dir, 'floors-local.json'), () => {
     if (mode() === 'member') emitFloors()
-  }, { executionAuthority, defaultEngine: () => defaultsNow().engine ?? '', executionDefaults: () => defaultsNow(), switchConversation: carryConversation, validateCodexThread: (f, a, t) => assertCodexThreadAvailable(allFloors(), f, a, t), events: recordFloorEvent })
+  }, { note: line => log?.info(line), executionAuthority, defaultEngine: () => defaultsNow().engine ?? '', executionDefaults: () => defaultsNow(), switchConversation: carryConversation, validateCodexThread: (f, a, t) => assertCodexThreadAvailable(allFloors(), f, a, t), events: recordFloorEvent })
   const offlineSettings = createOfflineSettings(path.join(o.dir, 'offline.json'))
   const controlFloors = createPcControlStore(path.join(o.dir, 'pc-control.json'), () => { emitFloors(); if (mode() !== 'member') pushState() }, { switchConversation: carryConversation, validateCodexThread: (f, a, t) => assertCodexThreadAvailable(allFloors(), f, a, t) })
   const pickFloors = () => (mode() === 'member' ? localFloors : hubFloors)
@@ -1239,6 +1271,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
     bindSession: (f, a, s) => storeFor(f).bindSession(f, a, s),
     setCodexThread: (f, a, t) => storeFor(f).setCodexThread(f, a, t),
     setHome: (f, a, h) => storeFor(f).setHome(f, a, h),
+    renameAgent: (f, a, n) => storeFor(f).renameAgent(f, a, n),
     setPersonAssistantDuty: (f, a, as) => storeFor(f).setPersonAssistantDuty(f, a, as),
     bySession: sid => bySession(sid),
     // Order o7e6d S1 (H1): the main store's load facts (this PC's own floors); the PC Control store's are read where they are needed.
@@ -1348,6 +1381,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
   const goalFloors = createGoalFloors({ dir: o.dir, log: o.log, ...(o.goalFloorsTest?.readText ? { readText: o.goalFloorsTest.readText } : {}) })
   // F-334 addendum: the order of a floor's goals in its curtain (ids and positions only, in the order module's own file). Written only by PUT /floors/:id/goal-order, read only by GET /goal-floors. The CRM is never touched.
   const goalOrder = createGoalOrder({ dir: o.dir, log: o.log, ...(o.goalOrderTest?.readText ? { readText: o.goalOrderTest.readText } : {}) })
+  // F-447 (his: notes in the goals curtain, written only by a person): a floor's notes, in the app's own file (floor-notes.json). Only the four floor-notes routes below call it; no tool, chat or other module does.
+  const floorNotes = createFloorNotes({ dir: o.dir, log: o.log, ...(o.floorNotesTest?.readText ? { readText: o.floorNotesTest.readText } : {}) })
   // F-361: where each goal has reached (one cleaned line per goal, in the module's own file). Written only by the goal_progress case and the crm_goal_update stamp of toolFor, read only by GET /floors/:id/goal-progress; a
   // change tells the first owner's pages with a text-free poke on the events socket (eventFor lets it go to the first owner and nobody else).
   const tellPagesAboutGoals = (floorId: string) => emit({ t: 'goal-progress', floorId })
@@ -1357,6 +1392,17 @@ export function createAgentic(o: AgenticOptions): Agentic {
   // F-362: the goals that WAIT for him (one cleaned line each, in the module's own file). Set only by the goal_wait case of toolFor; ended only by his answer or his dismissal (answerWait, dismissWait: his page, human-only);
   // read by GET /floors/:id/goal-progress, by his answer route and by the heartbeat (agentIsWaiting). The same poke tells his pages.
   const goalWait = createGoalWait({ dir: o.dir, log: o.log, onChange: tellPagesAboutGoals })
+  // F-335 (Akash's request, relayed by the Lead on 24 Nov 2026: goal reminders): a person's own reminders about CRM goals, in the app's own small file (reminders.json: goal ids, times, the person's CRM id, never a
+  // word of a goal). Read and written only by the four /reminders routes, each for the signed-in person it asks (remindersOfCaller); the CRM is never called.
+  const reminders = createReminders({ dir: o.dir, log: o.log })
+  // F-336 (Akash's request, relayed by the Lead on 24 Nov 2026: agent tasks; Shubham's: a page of his own, "Shubham Agentic"): tasks for agents (a description, an expected output, an owner agent, the tasks it follows, a result
+  // and a check step), in the app's own small file (agent-tasks.json). Read and written only by the four /agent-tasks routes (the owners' page) and the four agent_task_ tools (the owner's chats); the app types a task's
+  // brief into its owner's chat when it is ready (sendAgentTaskBriefs) and asks a reviewer agent to check (askReview). No model is run here and nothing leaves this PC.
+  const agentTasks = createAgentTasks({ dir: o.dir, log: o.log })
+  // F-337 (Akash's request, relayed by the Lead on 24 Nov 2026: agent memory; Shubham's: a page of his own, "Shubham Memory"): the agents' memory (working, lessons, people) in the app's own small file
+  // (agent-memory.json). Read and written only by the four /agent-memory routes (the owners' page: view, edit, delete) and the two agent_memory_ tools (the owner's chats: add and recall). A text that looks like a
+  // password or a key is refused; memory that came from a WhatsApp chat is seen only by an owner or a person that chat is assigned to (no assignment exists yet: owners only). No model is run here.
+  const agentMemory = createAgentMemory({ dir: o.dir, log: o.log })
   const crmReads = createCrmReads({ proxy: crmProxy })
   const crmWrite = createCrmWrite({ proxy: crmProxy })
   // order o57e2, o4d14: the Accounts page's Email tab, read from the NEW Supabase project (schema sad; db/accounts/README.md) through the login sad_app named in two files in this state folder. Nothing connects
@@ -3482,17 +3528,84 @@ export function createAgentic(o: AgenticOptions): Agentic {
   /** Catch-up, one at a time: a copy brought up to the far end's in the background. */
   const pulling = new Set<string>()
   let pulls: Promise<void> = Promise.resolve()
+  /** The chats whose copy is not brought up from the hub, and why (the last reason said in the log): one line when it starts or changes, not one for every state frame. */
+  const refusedCopyUps = new Map<string, string>()
+  /**
+   * Whether `peer` cannot supply `sid`'s transcript here as things stand: the chat is pinned to another PC, or its agent's profile is a Codex-in-Claude one that the legacy mirror can't
+   * carry. The first two rules controlTransferGuard throws (so no stream is ever opened for it), asked without I/O. The answer holds until the pin or the agent's capability changes, and
+   * the log says it when it starts or changes, once. What changes with the link (pc-control-stale) is not in it: that is tried again.
+   */
+  function copyUpRefused(peer: LinkPeer, sid: string): boolean {
+    let why: string | null = null
+    const at = bySession(sid)
+    if (at) {
+      try {
+        requireLegacyExecution(at.agent, defaultsNow())
+      } catch (e) {
+        why = message(e)
+      }
+    }
+    if (!why) {
+      const pin = controlPinnedPc(sid)
+      if (pin && peer.id !== pin && !(mode() === 'member' && pin === self().id && peer.id === team?.hub()?.id)) why = `it is pinned to another PC (${pin})`
+    }
+    if (!why) {
+      refusedCopyUps.delete(sid)
+      return false
+    }
+    if (refusedCopyUps.get(sid) !== why) {
+      refusedCopyUps.set(sid, why)
+      log?.info(`chat ${sid.slice(0, 8)}: its copy is not brought up from ${peer.name}: ${why}`)
+    }
+    return true
+  }
+  /** Whether this copy of a chat has to be brought up to the hub's `theirs`: shorter, the same size with another tail, or longer and not the hub's where the hub's ends (the same bytes twice, a fork). A longer copy that starts with all of the hub's is only ahead: left. */
+  function copyBehind(file: string, theirs: FileMark): boolean {
+    const mine = markOf(file)
+    if (mine.bytes < theirs.bytes) return true
+    if (mine.bytes === theirs.bytes) return mine.tail !== theirs.tail
+    return !sameMark(markOf(file, theirs.bytes), theirs)
+  }
+  /**
+   * The chats whose copy-up failed on this PC's own files (pullFailure.local: a file held by an antivirus scan, a full disk, a folder that won't take the rename), with
+   * when to try again: each failure doubles the wait (1 min, up to 30 min; `wait` is the one it got), a success forgets it. Until the wait is over nothing is tried: not at a
+   * state frame, and not when the hub's file has grown either. A failed append writes nothing, so every try asks for the whole missing range, and on a live chat whose copy stays
+   * locked a try at each growth would send an ever larger range each time (and the doubling would count tries, not minutes). Without a wait every state frame (about 11 s)
+   * brought the whole file over again (up to 380 MB) to fail at the swap again. The failures of the link (a drop, rubbish, a short transfer) never wait.
+   */
+  const copyUpRetry = new Map<string, { until: number; step: number; wait: number; code: string }>()
+  const copyUpFirstWait = o.copyUpRetryMs ?? 60_000
+  const waitText = (ms: number) => (ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${ms} ms`)
   function backfill(link: LinkPeer, sid: string) {
-    if (pulling.has(sid) || chats.info(sid) || switchFences.blocked(sid)) return
+    if (pulling.has(sid) || chats.info(sid) || switchFences.blocked(sid) || copyUpRefused(link, sid)) return
+    const hold = copyUpRetry.get(sid)
+    if (hold && Date.now() < hold.until) return
     pulling.add(sid)
     pulls = pulls
       .then(async () => {
         // Started here meanwhile: this PC writes it now.
         if (chats.info(sid) || switchFences.blocked(sid)) return
         const m = await pullFrom(link, sid, fileOf(sid))
-        log?.info(`chat ${sid.slice(0, 8)}: copy brought up from ${link.name} (${m.bytes} bytes)`)
+        copyUpRetry.delete(sid)
+        const id = sid.slice(0, 8)
+        log?.info(`chat ${id}: copy brought up from ${link.name} (${m.bytes} bytes) sent=${m.sent} replace=${m.replaced}${m.keptAs ? ` the copy that was replaced is kept as ${path.basename(m.keptAs)}` : ''}`)
+        if (m.keepFailed) log?.warn(`chat ${id}: the copy that was replaced could not be set aside (${m.keepFailed}); it was replaced all the same`)
+        if (m.pruneFailed) log?.debug(`chat ${id}: an older set-aside copy could not be removed (${m.pruneFailed}); the next replace tries again`)
       })
-      .catch(e => log?.warn(`couldn't bring chat ${sid.slice(0, 8)} up from ${link.name}: ${message(e)}`))
+      .catch(e => {
+        const id = sid.slice(0, 8)
+        const f = pullFailureOf(e)
+        if (!f?.local) return void log?.warn(`couldn't bring chat ${id} up from ${link.name}: ${message(e)}`)
+        const prev = copyUpRetry.get(sid)
+        const step = prev ? prev.step + 1 : 0
+        const wait = Math.min(copyUpFirstWait * 2 ** step, copyUpFirstWait * 30)
+        copyUpRetry.set(sid, { until: Date.now() + wait, step, wait, code: f.code })
+        // A failure that is the same as the last (same code) and no longer a wait goes to the debug log, not the warnings: the first, a new code and each doubling are said.
+        const again = `not brought over again for ${waitText(wait)}`
+        const text = `couldn't bring chat ${id} up from ${link.name}: ${f.code}${f.syscall ? ` on ${f.syscall}` : ''} (${path.basename(fileOf(sid))}); this PC's own files; ${again}`
+        if (!prev || prev.code !== f.code || wait > prev.wait) log?.warn(text)
+        else log?.debug(text)
+      })
       .finally(() => pulling.delete(sid))
   }
 
@@ -3668,8 +3781,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
       // Every copy here brought up to the hub's, unless this PC runs it (then it writes it).
       for (const [sid, theirs] of Object.entries(replica.marks)) {
         if (!validMirrorSid(sid) || !isMark(theirs) || chats.info(sid)) continue
-        const mine = markOf(fileOf(sid))
-        if (mine.bytes < theirs.bytes || (mine.bytes === theirs.bytes && mine.tail !== theirs.tail)) backfill(link, sid)
+        // backfill says no to a chat the hub can never supply (copyUpRefused); asked only of a copy that is behind, not of every mark on every frame (it scans the floors).
+        if (copyBehind(fileOf(sid), theirs)) backfill(link, sid)
       }
     } else if (raw.t === 'jsonl' && typeof raw.sid === 'string' && validMirrorSid(raw.sid) && typeof raw.from === 'number' && typeof raw.d === 'string') {
       if (chats.info(raw.sid) || switchFences.blocked(raw.sid)) return
@@ -6796,6 +6909,84 @@ export function createAgentic(o: AgenticOptions): Agentic {
     firstOwnerOnly(callerOf(r), `${r.method} ${AGENT_API_PREFIX}${AGENTIC_PREFIX}${r.rest}`)
     return tasksToGoalsStore
   }
+  /**
+   * F-335: whose reminders a /reminders route is about: the signed-in CRM person's own. `humanOnly` first (a chat's key, a request with no session and the open app are refused, as on the other person routes); the id is
+   * then the session's person, never anything from the body or the path. Not firstOwnerOnly: reminders are for every person who signs in (each one's own, individual), and the file holds ids and times only.
+   */
+  function remindersPerson(r: MountRequest): string {
+    humanOnly(r)
+    return callerOf(r).person!.id
+  }
+  /**
+   * F-336: who a /agent-tasks route is for: a signed-in CRM person (humanOnly: a chat's key and the open app are refused) who is an owner of the app (an administrator: the first owner or a second one). Fail closed
+   * here as well as in the policy row. Returns the id and the name that goes into the history.
+   */
+  function agentTasksPerson(r: MountRequest): { id: string; name: string } {
+    humanOnly(r)
+    const c = callerOf(r)
+    if (!access.isAdmin(c)) throw authError(403, 'Agent tasks are for the owners of this app.', 'admin-only')
+    const p = c.person!
+    return { id: p.id, name: (p.name || p.username || 'An owner').slice(0, 80) }
+  }
+  /** F-336: whether this names a real agent of a floor of this app. */
+  const agentRefOk = (r: AgentRef) => floors.list().some(f => f.id === r.floorId && f.agents.some(a => a.id === r.agentId))
+  /** "Mobile on Final": the agent's name and its floor's, for the briefs and the lists. */
+  const agentRefName = (r: AgentRef) => {
+    const f = floors.list().find(x => x.id === r.floorId)
+    const a = f?.agents.find(x => x.id === r.agentId)
+    return a && f ? `${a.name} on ${f.name}` : 'an agent'
+  }
+  /** Types `body` into an agent's chat when that chat is running (on this PC or another); false when there is nothing running to type into. Never throws. */
+  async function typeIntoAgent(ref: AgentRef, body: string): Promise<boolean> {
+    try {
+      const sid = floors.list().find(f => f.id === ref.floorId)?.agents.find(a => a.id === ref.agentId)?.sessionId
+      if (!sid) return false
+      const w = whereAll()[sid]
+      if (!w) return false
+      if (w.id !== self().id) return await typeInto({ sessionId: sid, id: w.id }, body).catch(() => false)
+      chats.typeWhenReady(sid, body, { holdForDraft: true })
+      return true
+    } catch {
+      return false
+    }
+  }
+  /** F-336: the briefs of these tasks go into their owners' chats; a task whose owner's chat is not running waits (the owner finds it with agent_task_list). A ready task is working once its brief was typed. */
+  async function sendAgentTaskBriefs(send: readonly AgentTask[]): Promise<void> {
+    for (const t of send) {
+      if (!t.owner) continue
+      const typed = await typeIntoAgent(t.owner, briefOf(t, agentTasks.list(), agentRefName))
+      if (typed) agentTasks.delivered(t.id)
+      else log?.info(`agent task ${t.id}: the owner's chat is not running, so the brief waits (agent_task_list)`)
+    }
+  }
+  /**
+   * F-337: who a /agent-memory route is for: a signed-in CRM person who is an administrator (humanOnly first: a chat's key and the open app are refused). Owners view, edit and delete; the viewer is the whole
+   * memory. Fail closed here as well as in the policy row.
+   */
+  function agentMemoryOwner(r: MountRequest): { viewer: Viewer; name: string } {
+    humanOnly(r)
+    const c = callerOf(r)
+    if (!access.isAdmin(c)) throw authError(403, 'Agent memory is for the owners of this app.', 'admin-only')
+    const p = c.person!
+    return { viewer: { owner: true, personId: p.id, agent: null }, name: (p.name || p.username || 'An owner').slice(0, 80) }
+  }
+  /** F-337: a task that was sent back leaves a lesson ("When asked to ..., the result was sent back: <why>"), kept for every agent. A lesson that cannot be kept (its words look like a secret, or the file cannot be written) never fails the task. */
+  function rememberRejection(t: AgentTask): void {
+    try {
+      const last = t.history.at(-1)
+      if (!last || last.verdict !== 'fail' || !last.reason) return
+      const v = lessonFromRejection(t.title, last.reason)
+      if (v) agentMemory.add(v, { kind: 'task', by: 'the check', ref: t.id }, null)
+    } catch {
+      // not kept; the task goes on
+    }
+  }
+  /** F-336: a task that went to be checked by an AGENT: that reviewer's chat is asked. (A person's check is on the page.) */
+  async function askReview(t: AgentTask): Promise<void> {
+    if (t.status !== 'checking' || t.check.kind !== 'agent' || !t.check.reviewer) return
+    const typed = await typeIntoAgent(t.check.reviewer, reviewBriefOf(t, agentRefName))
+    if (!typed) log?.info(`agent task ${t.id}: the reviewer's chat is not running, so the check waits (agent_task_list)`)
+  }
 
   /**
    * F-334 addendum: PUT /floors/<floor>/goal-order { ids } -> { ok, order }: his reorder of the goals shown in a floor's curtain. In this order, and every step BEFORE the order file is read or written: a chat's key and every
@@ -6818,6 +7009,73 @@ export function createAgentic(o: AgenticOptions): Agentic {
     } catch (e) {
       if (e instanceof GoalOrderError && e.kind === 'invalid') throw refused()
       throw Object.assign(apiError(503, 'The order could not be saved.'), { code: 'goal-order-write' })
+    }
+  }
+
+  /**
+   * F-447 (his: "notes in the chat windows ... only written by human for tracking each floor"): the four routes of a floor's notes (GET the list, POST a note, PATCH its text, DELETE it). The first owner's own page only. In this order, and
+   * every step BEFORE the notes file is read or written: a chat's key and every non-person are refused (humanOnly), every administrator who is not the first owner by id (firstOwnerOnly), a floor id that is not well formed or not a floor of this
+   * app (404), a note id that is not a note id (404), a body that is not exactly what the route takes (400), then the text (1 to 2000 characters of plain text). A damaged notes file is never written over (503, nothing changed). The CRM and the
+   * AI notebook are never touched; the log line is a floor id and a count.
+   */
+  function floorNotesGate(r: MountRequest, floorId: string, noteId?: string) {
+    humanOnly(r)
+    firstOwnerOnly(callerOf(r), `${r.method} ${AGENT_API_PREFIX}${AGENTIC_PREFIX}${r.rest}`)
+    if (!LINK_ID_RE.test(floorId)) throw apiError(404, 'No such floor')
+    floorOf(floorId)
+    if (noteId !== undefined && !NOTE_ID_RE.test(noteId)) throw Object.assign(apiError(404, NOTES_WORDS.missing), { code: 'floor-note-missing' })
+  }
+  function floorNotesFailed(e: unknown): never {
+    if (!(e instanceof FloorNotesError)) throw Object.assign(apiError(503, NOTES_WORDS.write), { code: 'floor-notes-write' })
+    switch (e.kind) {
+      case 'bad': throw Object.assign(apiError(400, NOTES_WORDS.bad), { code: 'floor-note-text' })
+      case 'full': throw Object.assign(apiError(409, NOTES_WORDS.full), { code: 'floor-notes-full' })
+      case 'full-all': throw Object.assign(apiError(409, NOTES_WORDS.fullAll), { code: 'floor-notes-full' })
+      case 'big': throw Object.assign(apiError(409, NOTES_WORDS.big), { code: 'floor-notes-full' })
+      case 'missing': throw Object.assign(apiError(404, NOTES_WORDS.missing), { code: 'floor-note-missing' })
+      case 'unreadable': throw Object.assign(apiError(503, NOTES_WORDS.unreadable), { code: 'floor-notes-read' })
+      default: throw Object.assign(apiError(503, NOTES_WORDS.write), { code: 'floor-notes-write' })
+    }
+  }
+  const floorNoteBadBody = () => Object.assign(apiError(400, NOTES_WORDS.bad), { code: 'floor-note-text' })
+  function floorNotesList(r: MountRequest, floorId: string) {
+    floorNotesGate(r, floorId)
+    try {
+      return { notes: floorNotes.list(floorId) }
+    } catch (e) {
+      return floorNotesFailed(e)
+    }
+  }
+  function floorNoteAdd(r: MountRequest, floorId: string) {
+    floorNotesGate(r, floorId)
+    const body = r.body
+    if (!isObject(body) || !('text' in body) || Object.keys(body).some(k => k !== 'text' && k !== 'requestId')) throw floorNoteBadBody()
+    if (body.requestId !== undefined && (typeof body.requestId !== 'string' || !NOTE_REQUEST_ID_RE.test(body.requestId))) throw floorNoteBadBody()
+    const person = callerOf(r).person
+    if (!person) throw authError(401, 'Sign in before using this.', 'sign-in')
+    try {
+      return { ok: true, note: floorNotes.add(floorId, body.text, { id: person.id, name: person.name }, body.requestId as string | undefined) }
+    } catch (e) {
+      return floorNotesFailed(e)
+    }
+  }
+  function floorNoteEdit(r: MountRequest, floorId: string, noteId: string) {
+    floorNotesGate(r, floorId, noteId)
+    const body = r.body
+    if (!isObject(body) || Object.keys(body).length !== 1 || !('text' in body)) throw floorNoteBadBody()
+    try {
+      return { ok: true, note: floorNotes.edit(floorId, noteId, body.text) }
+    } catch (e) {
+      return floorNotesFailed(e)
+    }
+  }
+  function floorNoteDelete(r: MountRequest, floorId: string, noteId: string) {
+    floorNotesGate(r, floorId, noteId)
+    try {
+      floorNotes.remove(floorId, noteId)
+      return { ok: true }
+    } catch (e) {
+      return floorNotesFailed(e)
     }
   }
 
@@ -7735,6 +7993,47 @@ export function createAgentic(o: AgenticOptions): Agentic {
         log?.info(`${agent.name} set ${a.name}'s effort to ${level}`)
         return `${kept}, and its running chat (on ${w.name}) is on ${level} now: /effort ${level} was typed into it.`
       }
+      // F-444 (Shubham, 6 Dec 2026: "rename the chats to agent number plus the name of the machine ahead of it ... Keep it like that"): the owner's two doors to an agent's name and home PC. ADMIN_TOOLS holds both (the owner of the app's
+      // chats only); the hub does them (a member forwards a chat's tool call to it, and a chat of a floor made on a member alone is refused here).
+      case 'agent_rename':
+      case 'agent_set_home': {
+        const { floor: f, agent: a } = findAgent(args.floor, args.agent)
+        access.needFloor(me, f, 'manage', toolWhere)
+        access.needChat(me, a, 'owner', toolWhere)
+        if (isPcControl(f)) throw immutablePcControl()
+        if (f.agents.some(x => isPersonAssistant(x))) throw apiError(409, "A personal Assistant's floor keeps its names and homes: this tool does not change them.")
+        if (name === 'agent_rename') {
+          const checked = checkAgentName(args.name)
+          if (!checked.ok) throw apiError(400, checked.why)
+          if (checked.name === a.name) return `${a.name} on ${f.name} already has that name; nothing changed.`
+          const after = floors.renameAgent(f.id, a.id, checked.name)
+          log?.info(`${agent.name} renamed ${a.name} to ${checked.name} on ${f.name}`)
+          const home = agentOf(after, a.id).homePcName
+          const note = home && !checked.name.startsWith(`${pcLabel(home)} `) ? ` (its home is ${home}; the name does not start with it, which is allowed)` : ''
+          return `${a.name} on ${f.name} is now called ${checked.name}${note}. Its chat, conversation and home are as they were.`
+        }
+        // agent_set_home: the chat is NOT started; the home moves, the next open starts it there.
+        if (keepsAssistantHistory(a)) throw apiError(409, `${a.name} is an Assistant or an Orchestrator: its home moves with Switch computer, not with this tool.`)
+        if (engineFor(a) !== 'claude' || a.executionProfile !== undefined) throw apiError(409, `${a.name} is a Codex or managed chat: its conversation stays on the PC that holds it, and this tool does not move it.`)
+        if (a.sessionId && (chats.info(a.sessionId) || whereAll()[a.sessionId])) throw apiError(409, `${a.name}'s chat is running (on ${whereAll()[a.sessionId]?.name ?? self().name}). Stop it first, so its home and its conversation move together; nothing was changed.`)
+        // Agent 6's read (6 Dec 2026): whereAll() cannot see a chat that runs on a PC that is off the link right now (its live list is dropped with the link), but the Server still HOLDS the chat for that PC. Moving the home then would leave a running chat with a home elsewhere.
+        const leased = a.sessionId ? held.get(a.sessionId) : undefined
+        if (a.sessionId && leased?.holder && leased.holder !== self().id) throw apiError(409, `${a.name}'s chat is held by ${leased.holderName ?? leased.holder}: it may be running there (that PC is not reporting it just now). Nothing was changed; wait until ${leased.holderName ?? 'that PC'} lets it go or is back, or use Switch computer.`)
+        const wanted = typeof args.pc === 'string' ? args.pc.trim().toLowerCase() : ''
+        if (!wanted) throw apiError(400, 'pc is the name or id of a PC the Server knows')
+        // The PCs the hub knows: those linked now, and those on its devices list that are offline (a home may be set on a PC that is off: its chat opens there once it is back).
+        const known = pcs().map(p => ({ id: p.id, name: p.name }))
+        for (const d of controlDeviceCatalogue()) if (!known.some(p => p.id === d.id)) known.push({ id: d.id, name: d.name })
+        const target = known.find(p => p.id === args.pc || p.name.trim().toLowerCase() === wanted || pcLabel(p.name).toLowerCase() === wanted)
+        if (!target) throw apiError(404, `No PC called ${String(args.pc)} is known to the Server (${known.map(p => p.name).join(', ')})`)
+        if (a.homePc === target.id) return `${a.name} on ${f.name} already lives on ${target.name}; nothing changed.`
+        const followed = renamedForHome(a.name, a.homePcName, target.name)
+        if (followed && nameTaken(f.agents.filter(x => x.id !== a.id).map(x => x.name), followed)) throw apiError(409, `Its name would become "${followed}", which another agent on ${f.name} has. Nothing was changed; rename one of them first.`)
+        const after = floors.setHome(f.id, a.id, target)
+        const now = agentOf(after, a.id)
+        log?.info(`${agent.name} set the home of ${a.name} on ${f.name} to ${target.name}${now.name !== a.name ? ` (now called ${now.name})` : ''}`)
+        return `${a.name} on ${f.name} now lives on ${target.name}${now.name !== a.name ? `, and is called ${now.name}` : ''}. Its chat was not started: the next open starts it there, with its conversation${target.id === self().id ? '' : ` (${target.name} fetches the Server's copy)`}.`
+      }
       case 'app_stop_chat': {
         if (args.sessionId === sid) throw apiError(400, "That's your own chat")
         const at=typeof args.sessionId==='string'?bySession(args.sessionId):null
@@ -8099,6 +8398,104 @@ export function createAgentic(o: AgenticOptions): Agentic {
         })
         const task = await tasks.update(id, patch)
         return json({ id: task.id, text: task.text, done: task.done, deleted: task.deletedAt !== null })
+      }
+      // F-337: agent memory (shared/agent-memory.ts), for the owner's chats (ADMIN_TOOLS above): an agent ADDS and RECALLS; only the owners edit and delete (on their page). A secret is refused; an agent sees its own
+      // working memory and everything shared.
+      case 'agent_memory_add': {
+        const meRef: AgentRef = { floorId: floor.id, agentId: agent.id }
+        const kind = args.kind
+        const c = agentMemory.add(
+          { kind, text: args.text, ...(args.importance !== undefined ? { importance: args.importance } : {}), ...(args.about !== undefined ? { about: args.about } : {}), ...(args.tags !== undefined ? { tags: args.tags } : {}) },
+          { kind: 'agent', by: agentRefName(meRef), ref: null },
+          kind === 'working' ? meRef : null,
+        )
+        return json({ id: c.memory.id, kind: c.memory.kind, note: c.merged ? 'It nearly repeated an older memory, which is updated.' : 'Remembered.' })
+      }
+      case 'agent_memory_recall': {
+        const meRef: AgentRef = { floorId: floor.id, agentId: agent.id }
+        const l = agentMemory.list({ owner: true, personId: null, agent: meRef }, { kind: args.kind, q: args.query, limit: args.limit }, RECALL_MAX)
+        return json({
+          memories: l.items.map(x => ({ id: x.memory.id, kind: x.memory.kind, text: x.memory.text, about: x.memory.about, importance: x.memory.importance, tags: x.memory.tags, from: x.memory.source.kind, updated: x.memory.updatedAt, why: x.reasons })),
+          counts: l.counts,
+        })
+      }
+      // F-336: agent tasks (shared/agent-tasks.ts), for the owner's chats (ADMIN_TOOLS above). A chat is named by its floor and agent; it may submit only the tasks it OWNS and decide only the ones it was named REVIEWER of.
+      case 'agent_task_list': {
+        const meRef: AgentRef = { floorId: floor.id, agentId: agent.id }
+        const s = args.status === 'done' || args.status === 'all' ? args.status : 'open'
+        const limit = Math.max(1, Math.min(typeof args.limit === 'number' ? Math.floor(args.limit) : 20, 50))
+        const all = agentTasks.list()
+        const mineOnes = all.filter(t => sameRef(t.owner, meRef) || sameRef(t.check.reviewer, meRef) || (t.createdBy.kind === 'agent' && t.createdBy.id === agent.id))
+        const shown = mineOnes.filter(t => (s === 'all' ? true : s === 'done' ? t.status === 'done' || t.status === 'failed' || t.status === 'cancelled' : !['done', 'failed', 'cancelled'].includes(t.status))).slice(0, limit)
+        return json({
+          you: agentRefName(meRef),
+          tasks: shown.map(t => ({
+            id: t.id,
+            title: t.title,
+            status: t.status,
+            youAre: [sameRef(t.owner, meRef) ? 'owner' : null, sameRef(t.check.reviewer, meRef) ? 'reviewer' : null].filter(Boolean),
+            owner: t.owner ? agentRefName(t.owner) : null,
+            check: t.check.kind === 'agent' && t.check.reviewer ? `checked by ${agentRefName(t.check.reviewer)}` : t.check.kind === 'human' ? 'checked by a person' : 'no check',
+            tries: `${t.attempts} of ${t.maxAttempts}`,
+            dependsOn: t.dependsOn,
+            blockedBy: t.blockedBy,
+            description: t.description,
+            expectedOutput: t.expectedOutput,
+            feedback: t.feedback,
+            // The brief only for the owner, while there is something to do; the result only to the one who checks or made the task.
+            ...(sameRef(t.owner, meRef) && (t.status === 'ready' || t.status === 'working') ? { brief: briefOf(t, all, agentRefName) } : {}),
+            ...(t.result !== null && (sameRef(t.check.reviewer, meRef) || (t.createdBy.kind === 'agent' && t.createdBy.id === agent.id)) ? { result: t.result.length > 1500 ? `${t.result.slice(0, 1500)}... (cut)` : t.result } : {}),
+          })),
+        })
+      }
+      case 'agent_task_create': {
+        const nameToRef = (v: unknown, what: string): AgentRef => {
+          if (typeof v !== 'string' || !v.trim()) throw apiError(400, `${what} is missing`)
+          const [a, b] = v.includes('/') ? v.split('/').map(x => x.trim()) : [floor.name, v.trim()]
+          const f = floors.list().find(x => x.name.toLowerCase() === a.toLowerCase() || x.id === a)
+          const g = f?.agents.find(x => x.name.toLowerCase() === b.toLowerCase() || x.id === b)
+          if (!f || !g) throw apiError(400, `${what} "${v.slice(0, 80)}" is not an agent of one of the floors`)
+          return { floorId: f.id, agentId: g.id }
+        }
+        const owner = args.agent === undefined ? ({ floorId: floor.id, agentId: agent.id } satisfies AgentRef) : nameToRef(args.agent, 'agent')
+        const kind = args.check === 'agent' || args.check === 'none' ? args.check : 'human'
+        const dependsOn = Array.isArray(args.dependsOn) ? args.dependsOn : undefined
+        const c = agentTasks.create(
+          {
+            title: args.title,
+            description: args.description,
+            expectedOutput: args.expectedOutput,
+            owner,
+            ...(dependsOn ? { dependsOn } : {}),
+            check: kind === 'agent' ? { kind, reviewer: nameToRef(args.reviewer, 'reviewer') } : { kind },
+            ...(args.maxAttempts !== undefined ? { maxAttempts: args.maxAttempts } : {}),
+          },
+          { kind: 'agent', id: agent.id, name: agentRefName({ floorId: floor.id, agentId: agent.id }) },
+          agentRefOk,
+        )
+        void sendAgentTaskBriefs(c.send)
+        return json({ added: c.task.id, status: c.task.status, note: c.send.length ? "The owner's chat is being sent the brief." : c.task.status === 'waiting' ? 'It waits for the tasks it follows.' : 'It is ready; the owner finds it with agent_task_list.' })
+      }
+      case 'agent_task_submit': {
+        const id = typeof args.id === 'string' ? args.id : ''
+        const task = agentTasks.get(id)
+        if (!task) throw Object.assign(apiError(404, 'No such task.'), { code: 'agent-task-none' })
+        if (!sameRef(task.owner, { floorId: floor.id, agentId: agent.id })) throw Object.assign(apiError(403, 'That task is not yours: only its owner can submit it.'), { code: 'agent-task-not-yours' })
+        const c = agentTasks.submit(id, args.result)
+        void sendAgentTaskBriefs(c.send)
+        void askReview(c.task)
+        return json({ id, status: c.task.status, note: c.task.status === 'done' ? 'Accepted: no check was asked for.' : c.task.check.kind === 'agent' ? 'Handed in; the reviewer agent is being asked to check it.' : 'Handed in; a person will check it.' })
+      }
+      case 'agent_task_decide': {
+        const id = typeof args.id === 'string' ? args.id : ''
+        const task = agentTasks.get(id)
+        if (!task) throw Object.assign(apiError(404, 'No such task.'), { code: 'agent-task-none' })
+        if (task.check.kind !== 'agent' || !sameRef(task.check.reviewer, { floorId: floor.id, agentId: agent.id })) throw Object.assign(apiError(403, 'You are not the reviewer of that task.'), { code: 'agent-task-not-yours' })
+        if (args.verdict !== 'pass' && args.verdict !== 'fail') throw Object.assign(apiError(400, AGENT_TASK_WHY_WORDS.verdict), { code: 'agent-task-verdict' })
+        const c = agentTasks.decide(id, args.verdict, args.reason, agentRefName({ floorId: floor.id, agentId: agent.id }))
+        if (args.verdict === 'fail') rememberRejection(c.task)
+        void sendAgentTaskBriefs(c.send)
+        return json({ id, status: c.task.status, note: c.task.status === 'done' ? 'Passed.' : c.task.status === 'failed' ? 'Failed: the tries are used up.' : 'Sent back to the owner with your reason.' })
       }
       // The CRM's goals (the Goals page's own list), by the person signed in to the CRM on this PC: the owner of the app, so ADMIN_TOOLS above.
       case 'crm_whoami':
@@ -10128,6 +10525,11 @@ export function createAgentic(o: AgenticOptions): Agentic {
     ['POST', /^\/floors\/([^/]+)\/goals\/([^/]+)\/dismiss$/, ([floorId, goalId], r) => dismissWait(r, floorId, goalId)],
     // F-334 addendum (his: "the ability to reorder the goals"): the order of one floor's goals, the owner's page only; ids only; the CRM is not touched. Every check comes before the order file is read or written.
     ['PUT', /^\/floors\/([^/]+)\/goal-order$/, ([floorId], r) => saveGoalOrder(r, floorId)],
+    // F-447 (his: "notes ... only written by human for tracking each floor"): a floor's notes, the first owner's own page only; human-only; every check comes before the notes file is read or written. Not the AI notebook, not a tool.
+    ['GET', /^\/floors\/([^/]+)\/floor-notes$/, ([floorId], r) => floorNotesList(r, floorId)],
+    ['POST', /^\/floors\/([^/]+)\/floor-notes$/, ([floorId], r) => floorNoteAdd(r, floorId)],
+    ['PATCH', /^\/floors\/([^/]+)\/floor-notes\/([^/]+)$/, ([floorId, noteId], r) => floorNoteEdit(r, floorId, noteId)],
+    ['DELETE', /^\/floors\/([^/]+)\/floor-notes\/([^/]+)$/, ([floorId, noteId], r) => floorNoteDelete(r, floorId, noteId)],
     // F-343 (his "yes please do it"): a goal added by hand in a floor's goals curtain. The owner's page only; every check comes before the CRM is called (addGoalByHand); the ONE other caller of crmGoals.add is the chat tool.
     ['POST', /^\/floors\/([^/]+)\/goals$/, ([floorId], r) => addGoalByHand(r, floorId)],
     // F-344b (his "add edit goals also"; "the view history button also with each task"): a goal changed by hand, and a goal's history read. The owner's page only; every check comes before the CRM is called; the history route only ever reads.
@@ -10135,6 +10537,60 @@ export function createAgentic(o: AgenticOptions): Agentic {
     ['GET', /^\/floors\/([^/]+)\/goals\/([^/]+)\/history$/, ([floorId, goalId], r) => goalHistory(r, floorId, goalId)],
     // F-354 (his "also when we click on the hisotyr give abiliy tto add history"): a note added to a goal's history by hand, from the History modal. The owner's page only; every check comes before the CRM is called (noteGoalByHand).
     ['POST', /^\/floors\/([^/]+)\/goals\/([^/]+)\/notes$/, ([floorId, goalId], r) => noteGoalByHand(r, floorId, goalId)],
+    // F-335: the signed-in person's own goal reminders. Each route first asks for a signed-in CRM person (a chat's key and the open app are refused) and then uses THAT person's id, never one from the body or the path.
+    ['GET', /^\/reminders$/, (_, r) => reminders.list(remindersPerson(r))],
+    ['POST', /^\/reminders$/, (_, r) => ({ ...reminders.add(remindersPerson(r), r.body) })],
+    ['PATCH', /^\/reminders\/([^/]+)$/, ([id], r) => ({ reminder: reminders.patch(remindersPerson(r), id, r.body) })],
+    ['DELETE', /^\/reminders\/([^/]+)$/, ([id], r) => {
+      reminders.remove(remindersPerson(r), id)
+      return { ok: true }
+    }],
+    // F-336: agent tasks, the owners' page (Shubham Agentic). Each route first asks agentTasksPerson(r): a signed-in CRM person who is an administrator. A person cannot submit a result (that is the owner agent's tool).
+    ['GET', /^\/agent-tasks$/, (_, r) => {
+      agentTasksPerson(r)
+      return { tasks: agentTasks.list() }
+    }],
+    ['POST', /^\/agent-tasks$/, (_, r) => {
+      const p = agentTasksPerson(r)
+      const c = agentTasks.create(r.body, { kind: 'person', id: p.id, name: p.name }, agentRefOk)
+      void sendAgentTaskBriefs(c.send)
+      return { task: c.task, sending: c.send.length }
+    }],
+    ['PATCH', /^\/agent-tasks\/([^/]+)$/, ([id], r) => {
+      const p = agentTasksPerson(r)
+      if (isObject(r.body) && r.body.action === 'submit') throw Object.assign(apiError(400, AGENT_TASK_WHY_WORDS.action), { code: 'agent-task-action' })
+      const c = agentTasks.act(id, r.body, p.name, agentRefOk)
+      if (isObject(r.body) && r.body.action === 'reject') rememberRejection(c.task)
+      void sendAgentTaskBriefs(c.send)
+      void askReview(c.task)
+      return { task: c.task, sending: c.send.length }
+    }],
+    ['DELETE', /^\/agent-tasks\/([^/]+)$/, ([id], r) => {
+      agentTasksPerson(r)
+      agentTasks.remove(id)
+      return { ok: true }
+    }],
+    // F-337: agent memory, the owners' page (Shubham Memory): view, add, edit and delete. Each route first asks agentMemoryOwner(r). An owner cannot make a working memory (it is an agent's own).
+    ['GET', /^\/agent-memory$/, (_, r) => {
+      const { viewer } = agentMemoryOwner(r)
+      const limit = Number(r.query.get('limit'))
+      const l = agentMemory.list(viewer, { kind: r.query.get('kind') ?? undefined, q: r.query.get('q') ?? undefined, ...(Number.isFinite(limit) && limit > 0 ? { limit } : {}) })
+      return { items: l.items.map(x => ({ ...x.memory, score: x.score, reasons: x.reasons })), counts: l.counts }
+    }],
+    ['POST', /^\/agent-memory$/, (_, r) => {
+      const { name } = agentMemoryOwner(r)
+      const c = agentMemory.add(r.body, { kind: 'owner', by: name, ref: null }, null)
+      return { memory: c.memory, merged: c.merged }
+    }],
+    ['PATCH', /^\/agent-memory\/([^/]+)$/, ([id], r) => {
+      agentMemoryOwner(r)
+      return { memory: agentMemory.patch(id, r.body) }
+    }],
+    ['DELETE', /^\/agent-memory\/([^/]+)$/, ([id], r) => {
+      agentMemoryOwner(r)
+      agentMemory.remove(id)
+      return { ok: true }
+    }],
     // F-127: this PC's setting for new chats while the Server is down, and how the floors made then are joining the Server's list.
     ['GET', /^\/offline-chats$/, () => offlineAnswer(), 'local'],
     // F-211: how far each chat's conversation is in the CRM drive's "Conversations" (the owner's: it names every chat and folder).

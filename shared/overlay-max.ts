@@ -2,7 +2,7 @@
 // button (or Alt+M, or Esc, or the browser's Back) puts it back. This is the pure part: where it may be offered, the box it takes, the words on its button and the Tab-wrap rule of its focus trap.
 // The browser side is src/overlay/maximize.ts (the state and the "Remember maximized" setting), the page-area measure is src/overlay/stage-box.ts, the panel is src/overlay/Panel.tsx.
 
-/** The shortcut shown in the button's tooltip. Alt+J opens the overlay, Alt+K is the Assistant's bar, Alt+B the CRM: Alt+M is free. */
+/** The shortcut shown in the button's tooltip. Alt+J opens the overlay, Alt+K is the Assistant's bar, Alt+B the CRM. Alt+M is this while the overlay is open, and the Floor notes tab of the Alt+G curtain otherwise (F-447, shared/curtain-tabs.ts curtainKeyTab: the curtain's Alt+M is not its own while the overlay is open). */
 export const MAX_SHORTCUT = 'Alt+M'
 
 /** The narrowest window that offers it: under this the chat is already the whole screen (the phone's sheet), so there is nothing to maximize and no button. The app's own phone/desk line. */

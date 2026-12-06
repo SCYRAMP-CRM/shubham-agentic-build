@@ -88,6 +88,19 @@ export const TOOLS: ToolDef[] = [
       additionalProperties: false,
     },
   },
+  // F-444 (Shubham, 6 Dec 2026: "rename the chats to agent number plus the name of the machine ahead of it ... Keep it like that"): the owner's two doors to an agent's name and home PC, hub only.
+  {
+    name: 'agent_rename',
+    description:
+      "Rename one agent (any floor of the owner's; a person's own Assistant floor is refused). Only its name changes: its chat, conversation, home PC and settings stay. The name must be unique on its floor, 1 to 80 characters. The shape \"<machine> Agent <n>\" (\"Server Agent 14\", \"Z800 Agent 6\") is accepted and is not forced. The owner's chats only; the hub does it.",
+    inputSchema: { type: 'object', properties: { ...agentRef, name: { type: 'string', description: 'The new name.' } }, required: ['floor', 'agent', 'name'], additionalProperties: false },
+  },
+  {
+    name: 'agent_set_home',
+    description:
+      "Set the PC an agent's chat lives on (its home) WITHOUT starting the chat: the next time it is opened it starts there, with its conversation (the PC fetches the Server's copy). Refused when the chat is running anywhere (stop it first), for a person's own Assistant, for a Codex or managed chat, and for a PC Control slot. The PC is one the Server knows (online or not), by name or id. A name of exactly the shape \"<old machine> Agent <n>\" follows the move (\"Server Agent 2\" becomes \"Z800 Agent 2\"); refused when that new name is taken on the floor. The owner's chats only; the hub does it.",
+    inputSchema: { type: 'object', properties: { ...agentRef, pc: { type: 'string', description: 'The PC, by name or id (app_chats lists the PCs that are online).' } }, required: ['floor', 'agent', 'pc'], additionalProperties: false },
+  },
   {
     name: 'app_stop_chat',
     description: "Stop a running chat (any floor, any PC). Its conversation is kept; opening it again picks it back up. Never your own.",
@@ -294,6 +307,101 @@ export const TOOLS: ToolDef[] = [
         delete: { type: 'boolean', description: 'true: remove it from the list (it can be brought back from the Tasks tab for a while).' },
       },
       required: ['id'],
+      additionalProperties: false,
+    },
+  },
+  // F-337: AGENT MEMORY (the Shubham Memory page): three kinds, kept by the app. The owner's chats only (ADMIN_TOOLS). An agent adds and recalls; only the owners edit and delete.
+  {
+    name: 'agent_memory_add',
+    description:
+      "Remember something for later, in the app's AGENT MEMORY. Three kinds: \"working\" (what YOU hold for the job you are on now: private to you, forgotten after a week), \"lessons\" (what worked or did not, for every agent: say the lesson, not the story) and \"people\" (what is known about a person you deal with: also give `about`, their name). Keep it to one fact in one or two sentences. NEVER put a password, a key, a token or a login in it: the app refuses it. A memory that nearly repeats an older one updates that one. The owners can read, edit and delete what you add.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['working', 'lessons', 'people'], description: 'working, lessons or people.' },
+        text: { type: 'string', description: 'The fact, self-contained (at most 1000 characters).' },
+        importance: { type: 'number', description: '1 (minor) to 5 (always remember). Default 3.' },
+        about: { type: 'string', description: 'For people: who it is about (a name, at most 80 characters).' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Up to 5 short lowercase tags (letters, digits, dashes).' },
+      },
+      required: ['kind', 'text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_memory_recall',
+    description:
+      "Recall from the app's AGENT MEMORY, best first: it ranks by how well the words match, how recent it is and how important. You see your OWN working memory and every lesson and person. Use it before you start a job (\"what did we learn about quotes?\") and when a person's name comes up. Each result says why it matched. With no query you get the most recent and important.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'What to look for, in your own words.' },
+        kind: { type: 'string', enum: ['working', 'lessons', 'people'], description: 'Only this kind.' },
+        limit: { type: 'number', description: 'How many at most (default 8, max 25).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  // F-336: AGENT TASKS (the Shubham Agentic page): a task has a description, an expected output, an owner agent, the tasks it follows, a result and a check step. The owner's chats only (ADMIN_TOOLS).
+  {
+    name: 'agent_task_list',
+    description:
+      "List the app's AGENT TASKS that concern YOU: the ones you own (to do, or sent back), the ones you were asked to check, and the ones you made. Each has its id, title, status (waiting, ready, working, checking, done, failed, cancelled), what to do, what the result must be, the results of the tasks it follows, and for yours a ready-to-follow `brief`. Use it when a task was sent to you and you want it again, or to see what waits for your check. A task you own that is ready or working: do it, then call agent_task_submit.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['open', 'done', 'all'], description: 'open (default): waiting, ready, working or checking; done: finished ones; all.' },
+        limit: { type: 'number', description: 'How many at most (default 20, max 50).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_task_create',
+    description:
+      "Make an AGENT TASK for an agent (yourself by default): a title, what to do, what the RESULT must be (the expected output: be specific, it is what the check measures), the tasks it follows (their results go into its brief), and who checks it. The owner agent is sent the brief when the task is ready. The check is a person (default), another agent (give `reviewer`), or none. An agent never checks its own task. Use it to split a job into steps for other agents, in order.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'A short title (at most 120 characters).' },
+        description: { type: 'string', description: 'What to do (at most 4000 characters).' },
+        expectedOutput: { type: 'string', description: 'What the result must be, so it can be checked (at most 2000 characters).' },
+        agent: { type: 'string', description: 'The owner: an agent NAME on your floor, or "Floor name / Agent name". Default: you.' },
+        dependsOn: { type: 'array', items: { type: 'string' }, description: 'Ids of tasks this one follows (from agent_task_list / agent_task_create). At most 10.' },
+        check: { type: 'string', enum: ['human', 'agent', 'none'], description: 'Who checks the result: a person (default), an agent (also give reviewer), or nobody.' },
+        reviewer: { type: 'string', description: 'For check "agent": the reviewer agent, named as for `agent`.' },
+        maxAttempts: { type: 'number', description: 'How many tries the owner has when the check rejects (1 to 5, default 3).' },
+      },
+      required: ['title', 'description', 'expectedOutput'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_task_submit',
+    description:
+      "Hand in the RESULT of an agent task you own (its id is in the brief you were sent, or in agent_task_list). Put the whole result in `result`: it is what the check reads, and what the tasks that follow receive. If a check rejects it you are sent the reason and told to try again; after the tries run out the task fails. Only the owner of a task can submit it.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: "The task's id." },
+        result: { type: 'string', description: 'The result, complete (at most 20000 characters).' },
+      },
+      required: ['id', 'result'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_task_decide',
+    description:
+      "CHECK an agent task you were named the reviewer of: read its result against its expected output, then pass it or fail it. A fail needs a `reason`, which is sent to the owner so it can try again: say exactly what is missing or wrong. Only the named reviewer can decide, and only while the task is being checked.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: "The task's id." },
+        verdict: { type: 'string', enum: ['pass', 'fail'], description: 'pass: accepted; fail: back to the owner with the reason.' },
+        reason: { type: 'string', description: 'For a fail: why (at most 1000 characters). Optional for a pass.' },
+      },
+      required: ['id', 'verdict'],
       additionalProperties: false,
     },
   },

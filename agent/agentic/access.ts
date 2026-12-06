@@ -146,6 +146,11 @@ export const POLICY: readonly [string, RegExp, Rule][] = [
   ['POST', /^\/floors\/([^/]+)\/goals\/([^/]+)\/answer$/, OWNER],
   ['POST', /^\/floors\/([^/]+)\/goals\/([^/]+)\/dismiss$/, OWNER],
   ['PUT', /^\/floors\/([^/]+)\/goal-order$/, OWNER],
+  // F-447: a floor's notes (list, add, edit, delete): the first owner's own page only; human-only; every check comes before the notes file is read or written.
+  ['GET', /^\/floors\/([^/]+)\/floor-notes$/, OWNER],
+  ['POST', /^\/floors\/([^/]+)\/floor-notes$/, OWNER],
+  ['PATCH', /^\/floors\/([^/]+)\/floor-notes\/([^/]+)$/, OWNER],
+  ['DELETE', /^\/floors\/([^/]+)\/floor-notes\/([^/]+)$/, OWNER],
   // F-343: a goal added by hand in the goals curtain (the owner's page only; the route asks for a signed-in human and the first owner by id before it touches the CRM).
   ['POST', /^\/floors\/([^/]+)\/goals$/, OWNER],
   // F-344b: a goal changed by hand (the Edit goal form) and a goal's history read (the History modal): the owner's page only; the routes ask for a signed-in human and the first owner by id before the CRM is touched.
@@ -153,6 +158,21 @@ export const POLICY: readonly [string, RegExp, Rule][] = [
   ['GET', /^\/floors\/([^/]+)\/goals\/([^/]+)\/history$/, OWNER],
   // F-354: a note added to a goal's history by hand (the History modal): the owner's page only; the route asks for a signed-in human and the first owner by id before it touches the CRM.
   ['POST', /^\/floors\/([^/]+)\/goals\/([^/]+)\/notes$/, OWNER],
+  // F-335: a person's own goal reminders. Anyone signed in; each route asks for the signed-in CRM person itself (humanOnly) and answers that person's own, never another's.
+  ['GET', /^\/reminders$/, SIGNED],
+  ['POST', /^\/reminders$/, SIGNED],
+  ['PATCH', /^\/reminders\/([^/]+)$/, SIGNED],
+  ['DELETE', /^\/reminders\/([^/]+)$/, SIGNED],
+  // F-336: agent tasks (the Shubham Agentic page): the owners of the app, each route asking for a signed-in person who is an administrator.
+  ['GET', /^\/agent-tasks$/, OWNER],
+  ['POST', /^\/agent-tasks$/, OWNER],
+  ['PATCH', /^\/agent-tasks\/([^/]+)$/, OWNER],
+  ['DELETE', /^\/agent-tasks\/([^/]+)$/, OWNER],
+  // F-337: agent memory (the Shubham Memory page): the owners of the app, each route asking for a signed-in person who is an administrator.
+  ['GET', /^\/agent-memory$/, OWNER],
+  ['POST', /^\/agent-memory$/, OWNER],
+  ['PATCH', /^\/agent-memory\/([^/]+)$/, OWNER],
+  ['DELETE', /^\/agent-memory\/([^/]+)$/, OWNER],
   ['GET', /^\/offline-chats$/, SIGNED],
   // F-211: the conversations' copy in the CRM drive, chat by chat (the owner of the app only).
   ['GET', /^\/conversations-drive$/, OWNER],

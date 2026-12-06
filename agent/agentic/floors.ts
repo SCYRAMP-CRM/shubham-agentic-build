@@ -32,6 +32,7 @@ import { assertExecutionCAS, assertPreparedExecution, contractRecord, requireExe
 import { executionHttpError, executionIntentId, requireHttpExecutionSnapshot } from '../../shared/chat-execution-http.ts'
 import { executionIdentityOf, requireLegacyExecution } from './runtime-engine.ts'
 import { validatePreparedConversation } from './prepared-conversation.ts'
+import { checkAgentName, renamedForHome } from './home-name.ts'
 import type { ExecutionCommitStamp } from './execution-intents.ts'
 import type { FloorEventInput } from './floor-events.ts'
 import { readFloorPlatform, type FloorPlatform } from '../../shared/floor-platform.ts'
@@ -291,6 +292,12 @@ export interface FloorStore {
   setCodexThread(floorId: string, agentId: string, thread: string | null): Floor
   /** F-064: the PC an agent's chat lives on (null: none yet). Only the hub calls this, never a page. */
   setHome(floorId: string, agentId: string, home: { id: string; name: string } | null): Floor
+  /**
+   * F-444: one agent's name changed, nothing else (the floor's other agents are not sent back, so no one else's edit can be undone by it). 400 for a name that is not allowed
+   * (home-name.ts checkAgentName), 409 for a name another agent of the floor has or a PC Control slot. The chat, its conversation and its home are untouched. Only the hub's
+   * agent_rename tool calls this; a page changes a name through the floor's chart as before.
+   */
+  renameAgent(floorId: string, agentId: string, name: string): Floor
   /** F-162 slice B: sets a person's own Assistant's duty ('person-assistant') on its boss. Only own-assistant.ts calls this, never a page. */
   setPersonAssistantDuty(floorId: string, agentId: string, as?: ChatOwner | null): Floor
   /** The floor and agent a chat belongs to: how a tool call knows who is calling. */
@@ -369,6 +376,8 @@ export interface FloorStoreOptions {
    * dropped or moved, a share changed, an Assistant made), once per change, never before it and never able to fail it. Names and ids only, no content.
    */
   events?: (e: FloorEventInput) => void
+  /** One plain line for the app's log (names only, no content): told when the store decides something a person would otherwise have to guess (F-444: a name that did not follow its chat's home). Never able to fail a change. */
+  note?: (line: string) => void
   /** Absent in production in this phase: real storage, ACL/source fences and target proof are not wired. */
   executionAuthority?: FloorExecutionAuthority
   /** Check the other canonical stores before persisting a discovered native binding. */
@@ -1369,6 +1378,21 @@ export function createFloorStore(file: string, onChange: () => void = () => {}, 
       return clone(floor)
     },
 
+    renameAgent(floorId, agentId, name) {
+      assertWritable()
+      const floor = find(floorId)
+      if (floor.workspace === 'pc-control') throw Object.assign(apiError(409, 'PC Control has exactly two persistent slots; they keep their names.'), { code: 'pc-control-immutable' })
+      const agent = agentOf(floor, agentId)
+      const checked = checkAgentName(name)
+      if (!checked.ok) throw apiError(400, checked.why)
+      if (checked.name === agent.name) return clone(floor)
+      if (!uniqueName(floor, checked.name, agent.id)) throw apiError(409, `There is already an agent called "${checked.name}" on ${floor.name}`)
+      agent.name = checked.name
+      floor.updatedAt = now()
+      save()
+      return clone(floor)
+    },
+
     setHome(floorId, agentId, home) {
       assertWritable()
       const floor = find(floorId)
@@ -1378,6 +1402,15 @@ export function createFloorStore(file: string, onChange: () => void = () => {}, 
       const id = home?.id.trim().slice(0, 64) || null
       const name = id ? home!.name.trim().slice(0, NAME_MAX) || id : null
       if (agent.homePc === id && agent.homePcName === name) return clone(floor)
+      // F-444 (Shubham: "agent number plus the name of the machine ahead of it ... Keep it like that"): a name of exactly the shape "<old machine> Agent <n>" follows the chat to its new
+      // machine. Any other name is left as it is, and so is a name whose new form another agent of the floor already has (the move itself is never refused for that: the
+      // chat may already be running there; agent_set_home checks the clash BEFORE it moves anything).
+      const followed = id && name ? renamedForHome(agent.name, agent.homePcName, name) : null
+      if (followed && uniqueName(floor, followed, agent.id)) agent.name = followed
+      else if (followed) {
+        // Agent 6's read (6 Dec 2026): the move goes on, so say in the log why the name did not follow, or "Server Agent 2" on the Laptop stays a puzzle.
+        try { opts.note?.(`F-444: ${agent.name} on ${floor.name} keeps its name when its home moves to ${name}: another agent of the floor is already called "${followed}" (the home was moved)`) } catch { /* the change goes on */ }
+      }
       agent.homePc = id
       agent.homePcName = name
       rememberConversation(agent, engineOf(agent.engine, defaultEngine()))

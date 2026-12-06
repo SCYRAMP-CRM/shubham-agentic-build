@@ -16,6 +16,7 @@ import { AGENT_DIRECTORY_ROUTE } from './agent-directory.ts'
 import { AGENTS_AKASH, AGENTS_NEW, MEMORY, MEMORY_AKASH, PLATFORM_AKASH, PLATFORM_SHUBHAM } from './blank-pages.ts'
 import { LIVE_CLASSIC_ROUTE, OLD_LEGACY_ROUTE, OLD_ROUTE } from './old-route.ts'
 import { QUICK_ROUTE } from './quick-page.ts'
+import { SHUBHAM_PAGES } from './shubham-pages.ts'
 
 export type AccessMode = 'owner' | 'people' | 'everyone'
 
@@ -107,6 +108,8 @@ export const FEATURES: readonly Feature[] = [
   { key: 'paperclip', group: 'pages', label: 'Paperclip', blurb: 'Goals, issues and runs (empty for now).', pages: ['/paperclip'] },
   { key: 'schedules', group: 'pages', label: 'Schedules', blurb: 'Scheduled runs (empty for now).', pages: ['/schedules'] },
   { key: 'phone-app', group: 'pages', label: 'Phone app', blurb: 'The Android apps, to download.', pages: ['/phone-app'] },
+  // F-335 (his words: keep what he is building apart, with his name first): the pages of his own group, a row each, Only me like every page (shared/shubham-pages.ts).
+  ...SHUBHAM_PAGES.map((p): Feature => ({ key: p.key, group: 'pages', label: p.label, blurb: p.access, pages: [p.route], ...(p.locked ? { locked: p.locked } : {}) })),
   // PC control's tabs (order odbd8's list of tabs; the page itself is above).
   { key: 'pc-chats', group: 'pc-control', label: 'Chat 1 and Chat 2', blurb: 'Each PC’s two pinned chats (a chat restricted to someone stays so).', needs: 'pc-control' },
   { key: 'pc-screen', group: 'pc-control', label: 'Screen', blurb: 'Controlling a PC’s screen.', needs: 'pc-control', locked: 'It controls your PCs’ screens and keyboards.' },
@@ -260,6 +263,11 @@ export const ROUTES: readonly RouteRule[] = [
   r('WS', '\\/speech\\/stream', ['voice']),
   // Goals and the CRM: on the person's own CRM sign-in (agent/agentic/index.ts, the CRM proxy).
   r('*', `${A}\\/crm-proxy\\/.*`, ['goals', 'crm']),
+  // F-335: a person's own goal reminders (agent/agentic/reminders.ts): the feature of the Shubham Reminders page (shared/shubham-pages.ts), where they are made and read. Each person's own: the routes work from the signed-in person, never from the request.
+  r('GET', `${A}\\/reminders`, ['shubham-reminders']),
+  r('POST', `${A}\\/reminders`, ['shubham-reminders']),
+  r('PATCH', `${A}\\/reminders\\/[^/]+`, ['shubham-reminders']),
+  r('DELETE', `${A}\\/reminders\\/[^/]+`, ['shubham-reminders']),
   // CRM files: the CRM's own operations, which order oc186's slice 2 (Agent 5) runs on the person's own CRM session. Inert while 'crm-files' is
   // locked; that slice unlocks it. The PC's own parts (the drive, pins, spool, uploads) are listed nowhere, so they stay the owner's.
   r('GET', `${A}\\/crm-files\\/(status|children|search|node|file|versions|sync\\/log)`, ['crm-files']),
