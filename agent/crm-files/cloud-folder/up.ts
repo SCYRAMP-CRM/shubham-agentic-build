@@ -54,7 +54,8 @@ export function infoCandidates(entries: readonly ScanEntry[], state: PlaceState)
   const at = byPath(state)
   const out: string[] = []
   for (const [rel, attrs, size, mtime] of entries) {
-    if (attrs === ATTR.INVALID || out.length >= INFO_PER_LOOK || underRemoved(rel)) continue
+    // F-430 part B: what the ignore rules keep out (marked excluded) is never asked of Windows: it is nobody's in the CRM
+    if (attrs === ATTR.INVALID || out.length >= INFO_PER_LOOK || underRemoved(rel) || isExcludedAttr(attrs)) continue
     const mine = at.get(relKey(rel))
     if (isDirAttr(attrs)) {
       if (!mine && isPlaceholderAttr(attrs)) out.push(rel)
@@ -223,9 +224,17 @@ export interface UpPlan {
   ignored: (rel: string, isDir: boolean) => boolean
 }
 
+/** What the ignore rules keep out (the built-in list, .driveignore files, an editor's side files): `rel` with "/" between names. One rule for the write side and (F-430 part B) Explorer's "Ignored". */
+export function ignoreRule(ignores: DriveignoreFile[]): (rel: string, isDir: boolean) => boolean {
+  const matcher = createMatcher(buildRulesByFolder(ignores, { defaults: true }))
+  return (rel, isDir) => (!isDir && isSideName(baseOf(rel))) || matcher.isIgnored(rel, isDir) // F-423: a folder is never a side name
+}
+
+/** F-430 part B: Windows' "excluded" (both pin marks): something the ignore rules keep out, which the agent marked so; never a CRM file. */
+export const isExcludedAttr = (a: number): boolean => a !== ATTR.INVALID && (a & ATTR.PINNED) !== 0 && (a & ATTR.UNPINNED) !== 0
+
 export function planUp(i: UpPlanInput): UpPlan {
-  const matcher = createMatcher(buildRulesByFolder(i.ignores, { defaults: true }))
-  const ignored = (rel: string, isDir: boolean) => (!isDir && isSideName(baseOf(rel))) || matcher.isIgnored(rel, isDir) // F-423: a folder is never a side name
+  const ignored = ignoreRule(i.ignores)
   // F-420 fixes (G17): a CRM file whose name looks like an editor's lock file is the CRM's file, not a lock: it never makes the file beside it look "being edited" for ever
   const crmFiles = new Set([...i.placed.values()].filter(p => !p.isFolder).map(p => keyOf('windows', p.rel)))
   const busy = (rel: string) => {

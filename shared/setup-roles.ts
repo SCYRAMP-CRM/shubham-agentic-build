@@ -50,6 +50,8 @@ export const STEP_ROLES: Readonly<Record<string, readonly SetupRole[]>> = {
   // F-422: Node, Git and Claude Code are three steps now (they were 'node-git-claude'): all three for the Admin tab, in the list's own order.
   node: ['admin'],
   git: ['admin'],
+  // F-431: "Get the Shubham Agentic repository" is step 3, right after Git and before Claude Code: the Admin tab shows it too (the repository is public: no sign-in is needed first).
+  repo: ['admin'],
   'claude-code': ['admin'],
   chrome: ['admin'],
   tailscale: ['normal', 'admin'],

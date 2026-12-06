@@ -11,7 +11,9 @@ import {
   type CrmSyncActive,
   type CrmSyncDirection,
   type CrmSyncDone,
+  type CrmSyncVia,
   type CrmSyncView,
+  syncViaOf,
 } from '../../shared/crm-sync.ts'
 
 // F-415 (slice 1): the SYNC LOG. What the agent knew before: the waiting saves (the spool) and a count. A transfer that goes straight through was recorded nowhere, so "how many files are
@@ -34,6 +36,8 @@ const DAY_MS = 24 * 60 * 60 * 1000
 
 export interface SyncStart {
   direction: CrmSyncDirection
+  /** F-429: where the transfer comes from (the drive and what goes with it, or the CRM Files folder in File Explorer). Left out = not said (the page shows it with the drive's). */
+  via?: CrmSyncVia
   name: string
   folder?: string | null
   size?: number | null
@@ -172,7 +176,7 @@ export function createSyncLog(o: SyncLogOptions): SyncLog {
     const a = active.get(id)
     if (!a) return
     active.delete(id)
-    history.push({ id: a.id, direction: a.direction, name: a.name, folder: a.folder, size: a.size, result, reason: result === 'failed' ? reason : null, at: stamp(now()) })
+    history.push({ id: a.id, direction: a.direction, ...(a.via ? { via: a.via } : {}), name: a.name, folder: a.folder, size: a.size, result, reason: result === 'failed' ? reason : null, at: stamp(now()) })
     prune()
     later()
   }
@@ -187,7 +191,8 @@ export function createSyncLog(o: SyncLogOptions): SyncLog {
         if (!name || (s.direction !== 'up' && s.direction !== 'down')) return null
         const size = typeof s.size === 'number' && Number.isFinite(s.size) && s.size >= 0 ? Math.floor(s.size) : null
         const id = randomBytes(6).toString('hex')
-        active.set(id, { id, direction: s.direction, name, folder: cleanSyncText(s.folder ?? '', SYNC_NAME_MAX), size, bytes: null, since: stamp(now()) })
+        const via = syncViaOf(s.via)
+        active.set(id, { id, direction: s.direction, ...(via ? { via } : {}), name, folder: cleanSyncText(s.folder ?? '', SYNC_NAME_MAX), size, bytes: null, since: stamp(now()) })
         return {
           progress(bytes) {
             const a = active.get(id)

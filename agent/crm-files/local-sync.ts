@@ -9,7 +9,7 @@ import type { CrmSyncStatus } from '../../shared/crm-files.ts'
 import { writeAtomic } from '../config.ts'
 import { driveType } from '../drive/mime.ts'
 import { isSideName } from './dav-crm.ts'
-import { buildRulesByFolder, createMatcher, type DriveignoreFile } from './driveignore.ts'
+import { buildRulesByFolder, createMatcher, DEFAULT_PATTERNS, type DriveignoreFile } from './driveignore.ts'
 import {
   README_NAME,
   REMOVED_DIR,
@@ -48,8 +48,11 @@ const MB = 1024 * 1024
 const GB = 1024 * MB
 /** Downloads per pass, so a long first sync still lets this PC's own changes go up between its parts. */
 const DOWNLOADS_PER_PASS = 100
-/** Folders never walked: they are never synced (they would be ignored anyway), and they can be huge. */
-const SKIP_DIRS = new Set(['node_modules', '.git'])
+/**
+ * Folders not walked: the built-in list's plain names (F-428: .git, node_modules, .next, .venv, __pycache__ and the like). They are never synced (the built-in list ignores them) and they can hold tens of thousands of files, so
+ * a pass does not read them at all. A .driveignore line that re-includes one ("!.venv") makes it an ordinary folder again: it is walked only while the rules still ignore it (see walk).
+ */
+const SKIP_DIRS = new Set(DEFAULT_PATTERNS.filter(p => !/[!*?[/]/.test(p)).map(p => p.toLowerCase()))
 
 export const README_TEXT = `CRM Files: this PC's copy of the CRM's files (Shubham Agentic)
 
@@ -61,7 +64,7 @@ This folder is on this PC's own disk, so programs and Claude read and write it a
 - A file the CRM no longer lists (deleted there, or your access removed) is never deleted here: it moves to "${REMOVED_DIR}".
 - A file changed both here and in the CRM: both are kept. The CRM's stays in its place; this PC's is put beside it as "<name> (conflict, <PC>, <date>)" and goes up as a new file.
 - Files over 100 MB come here only when you mark them, or a folder above them, "Keep on this PC" on the app's CRM files page.
-- Editor and system files (~$..., *.tmp, Thumbs.db, desktop.ini, .DS_Store, node_modules, .git) never go up. A .driveignore file (written like .gitignore) in any folder adds more; it stays on this PC.
+- Editor and system files (~$..., *.tmp, Thumbs.db, desktop.ini, .DS_Store), version control folders (.git), the dependency and build-cache folders of common stacks (node_modules, .next, __pycache__, .venv and the like) and .env files never go up (.env.example does). A .driveignore file (written like .gitignore) in any folder adds more; it stays on this PC.
 - Scratch work belongs outside this folder: what is saved inside a project here is sent to the CRM.
 `
 
@@ -249,26 +252,30 @@ export function createLocalSync(o: LocalSyncOptions): LocalSync {
     const dirs: LocalScan['dirs'] = new Map()
     const ignores: DriveignoreFile[] = []
     const names = new Map<string, Set<string>>()
+    // The rules found so far, rebuilt when a .driveignore is read; a folder's own .driveignore is read BEFORE its entries are looked at, so it can re-include a tool folder beside it.
+    let skipper = createMatcher(buildRulesByFolder(ignores, { defaults: true }))
     const walk = async (abs: string, rel: string, depth: number) => {
       if (depth > 64) return
       const entries = await readdir(abs, { withFileTypes: true }).catch(() => [])
       names.set(key(rel), new Set(entries.map(e => e.name)))
+      const own = entries.find(e => e.isFile() && e.name === '.driveignore' && !(rel === '' && isReservedTop(e.name)))
+      if (own) {
+        ignores.push({ folder: rel, text: await readFile(path.join(abs, own.name), 'utf8').catch(() => '') })
+        skipper = createMatcher(buildRulesByFolder(ignores, { defaults: true }))
+      }
       for (const e of entries) {
         if (rel === '' && isReservedTop(e.name)) continue
         if (e.isSymbolicLink()) continue
         const childRel = rel ? `${rel}/${e.name}` : e.name
         const childAbs = path.join(abs, e.name)
         if (e.isDirectory()) {
-          if (SKIP_DIRS.has(e.name.toLowerCase())) continue
+          if (SKIP_DIRS.has(e.name.toLowerCase()) && skipper.isIgnored(childRel, true)) continue // a tool folder: not read, unless a rule re-includes it
           const st = await stat(childAbs).catch(() => null)
           if (!st) continue
           dirs.set(key(childRel), { rel: childRel, bornMs: st.birthtimeMs || st.ctimeMs })
           await walk(childAbs, childRel, depth + 1)
         } else if (e.isFile()) {
-          if (e.name === '.driveignore') {
-            ignores.push({ folder: rel, text: await readFile(childAbs, 'utf8').catch(() => '') })
-            continue
-          }
+          if (e.name === '.driveignore') continue // read above, before the entries
           const st = await stat(childAbs).catch(() => null)
           if (st) files.set(key(childRel), { rel: childRel, size: st.size, mtimeMs: st.mtimeMs })
         }
@@ -350,7 +357,7 @@ export function createLocalSync(o: LocalSyncOptions): LocalSync {
     /** F-415: a download is recorded in the sync log (what is syncing now, and the history); a fault in the log never fails the sync. */
     function fetchToTmp(pl: Placed) {
       const at = pl.rel.lastIndexOf('/')
-      return track(svc!.syncLog, { direction: 'down', name: pl.rel.slice(at + 1), folder: at < 0 ? '' : pl.rel.slice(0, at), size: pl.size }, t => fetchTo(pl, t))
+      return track(svc!.syncLog, { direction: 'down', via: 'drive', name: pl.rel.slice(at + 1), folder: at < 0 ? '' : pl.rel.slice(0, at), size: pl.size }, t => fetchTo(pl, t))
     }
 
     /** The CRM's bytes into .crm-sync/tmp, counted and hashed; a file over the cap (not kept) stops there. */

@@ -13,9 +13,9 @@ import type { MainMessage, PlaceholderInfo, ScanEntry, StartResult, WorkerEvent,
 import { CLOUD_STATE_DIR } from './settings.ts'
 import { createStatusIcons, type IconState, type StatusIcons } from './states.ts'
 import { ATTR } from './codes.ts'
-import { CloudStartError, type CloudHost, type CloudHostOptions, type CloudHostStatus, type CloudKeeping, type CloudPending, type CloudRecord, type WorkerLike } from './types.ts'
-import { adoptOwn, backRel, INFO_PER_LOOK, infoCandidates, readLocal, slashRel, type LocalLook } from './up.ts'
-import { createUpRunner, type UpFile } from './up-run.ts'
+import { CloudStartError, type CloudHost, type CloudHostOptions, type CloudHostStatus, type CloudIgnored, type CloudKeeping, type CloudPending, type CloudRecord, type WorkerLike } from './types.ts'
+import { adoptOwn, backRel, ignoreRule, INFO_PER_LOOK, infoCandidates, isExcludedAttr, readLocal, slashRel, underRemoved, type LocalLook } from './up.ts'
+import { createUpRunner, type RefusedRow, type UpFile } from './up-run.ts'
 import { planDisables, usersCut, USERS_WORDS, type UsersCut } from './users-part.ts'
 import type { CrmFilesService } from '../service.ts'
 import { isPermanent } from '../spool.ts'
@@ -56,12 +56,17 @@ const KEEP_RETRY_MAX_MS = 30 * 60_000
 const KEEP_CALL_MS = 10 * 60_000
 /** What the status says of a kept file whose download is slow. */
 export const KEEP_SLOW = 'It is taking long to come (a big file, a slow line, or many files at once); it is still being brought.'
+/** F-430 part B: items the ignore rules keep out marked (or unmarked) per pass, and how long one a program holds waits before it is tried again (doubling, at most 30 min). */
+const EXCLUDE_PER_PASS = 100
+const EXCLUDE_RETRY_MS = 60_000
 /** Custom icons set or cleared per pass (one Windows call each); the rest at the next pass. */
 const ICONS_PER_PASS = 200
 /** After a file with a custom icon left its place (the person renamed or moved it, the icon going with it), files new in the folder are cleared of an icon they should not have, this long. */
 const ORPHAN_MS = 10 * 60_000
 /** Which files carry a custom icon (so a restart clears what is no longer wanted). */
 export const ICONS_FILE = 'icons.json'
+/** F-430 (Agent 1, Alter): the refusals the CRM gave for good, kept across a restart so a refused file is not sent again by every start (up-run.ts). */
+export const REFUSED_FILE = 'refused.json'
 /** F-420 fixes (F1): while a pass makes many placeholders, the record of what is made is saved at least this often (and always at the end of the pass, whatever happened). */
 const SAVE_EVERY_MS = 2_000
 /** F-420 fixes (F3): names tried in "Removed in CRM" for one file (its own, then "2 - <name>" ...) before it waits for the next pass. */
@@ -71,7 +76,7 @@ function readShown(file: string): Map<string, { rel: string; state: IconState }>
   const m = new Map<string, { rel: string; state: IconState }>()
   try {
     const j = JSON.parse(readFileSync(file, 'utf8')) as { shown?: { rel?: unknown; state?: unknown }[] }
-    for (const x of j.shown ?? []) if (typeof x.rel === 'string' && (x.state === 'waiting' || x.state === 'failed')) m.set(relKey(x.rel), { rel: x.rel, state: x.state })
+    for (const x of j.shown ?? []) if (typeof x.rel === 'string' && (x.state === 'waiting' || x.state === 'failed' || x.state === 'ignored')) m.set(relKey(x.rel), { rel: x.rel, state: x.state })
   } catch {
     // none yet
   }
@@ -89,6 +94,22 @@ function readPlaced(file: string): PlaceState {
     // none yet
   }
   return emptyPlaceState()
+}
+
+/** The refusals kept on disk: only well-formed rows are taken (a damaged file is a file with none). */
+function readRefused(file: string): RefusedRow[] {
+  try {
+    const j = JSON.parse(readFileSync(file, 'utf8')) as { v?: number; rows?: unknown }
+    if (j && j.v === 1 && Array.isArray(j.rows)) {
+      return j.rows
+        .filter((r): r is RefusedRow => !!r && typeof r.key === 'string' && typeof r.why === 'string' && typeof r.sig === 'string' && typeof r.until === 'number' && Number.isFinite(r.until))
+        .map(r => ({ key: r.key, why: r.why.slice(0, 300), sig: r.sig, until: r.until }))
+        .slice(0, 2_000)
+    }
+  } catch {
+    // none yet
+  }
+  return []
 }
 
 const makeWorker = (data: WorkerStart): WorkerLike => new Worker(new URL('./worker.ts', import.meta.url), { workerData: data }) as unknown as WorkerLike
@@ -177,7 +198,22 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
   let timer: ReturnType<typeof setInterval> | null = null
   let pageTimer: ReturnType<typeof setInterval> | null = null
   // ---- F-420 phase 2: the write side ----
-  const up = createUpRunner({ pc: o.pc ?? os.hostname(), stableMs: o.stableMs, log: o.log })
+  const refusedPath = path.join(o.dir, CLOUD_STATE_DIR, REFUSED_FILE)
+  const up = createUpRunner({
+    pc: o.pc ?? os.hostname(),
+    stableMs: o.stableMs,
+    log: o.log,
+    refused: {
+      load: () => readRefused(refusedPath),
+      save: rows => {
+        try {
+          writeAtomic(refusedPath, JSON.stringify({ v: 1, rows }))
+        } catch (e) {
+          o.log?.warn(`cloud folder: what the CRM refused could not be kept (${errText(e)})`)
+        }
+      },
+    },
+  })
   /** Explorer's custom icons (null in a test that gives none; the real helper otherwise, made at each start, its process started only when an icon is to be set). */
   let icons: StatusIcons | null = null
   const makeIcons = (): StatusIcons | null => (o.icons === undefined ? createStatusIcons({ log: o.log }) : o.icons)
@@ -191,6 +227,15 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
   let waitingForSize = 0
   let pending: CloudPending[] = []
   let countsAt: string | null = null
+  // ---- F-430 part B: what the ignore rules keep out ----
+  /** Folders kept out and marked so at the last look: the scan does not look into them (their files take Windows' mark by themselves). */
+  let skipDirs: string[] = []
+  /** Items whose marking failed (a program holds them): not tried again before `next`. */
+  const excludeFails = new Map<string, { n: number; next: number }>()
+  let ignoredList: CloudIgnored[] = []
+  let ignoredCount = 0
+  let ignoredTop: { rel: string; dir: boolean }[] = []
+  const scanNow = (l: NonNullable<typeof link>) => l.call<ScanEntry[]>('scan', { skip: skipDirs })
   /** What the write side did that the person should see (a move the CRM refused, put back), newest first. */
   const upNotes: string[] = []
   // ---- F-426: the Users folder ----
@@ -458,7 +503,7 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
     const svc = o.service()
     if (!l || !running || !svc) return
     const t0 = Date.now()
-    let entries = await l.call<ScanEntry[]>('scan')
+    let entries = await scanNow(l)
     up.seen(entries, Date.now())
     noteSeen(entries)
     let look = await lookAt(l, entries)
@@ -521,7 +566,7 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
       }
     }
     if (u.crmChanged && !(await reread())) return
-    if (u.pathsChanged) entries = await l.call<ScanEntry[]>('scan')
+    if (u.pathsChanged) entries = await scanNow(l)
     // 1b. F-426: the caller's own personal items deleted here are hidden in the CRM (DISABLED: kept there, never removed); anything else of the CRM deleted here comes back (2. below)
     const deletes = await hideDeleted(svc, entries, look, placed, users, u.movedAside)
     if (deletes.hidden && !(await reread())) return
@@ -652,11 +697,16 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
     await pinSync.placed(made).catch(pinFail)
     await pinSync.page().catch(pinFail)
     // 4. The icons and the counts, from the folder as it is now.
-    const now = await l.call<ScanEntry[]>('scan')
+    let now = await scanNow(l)
+    // F-430 part B: what the ignore rules keep out is marked so (Windows' "excluded"; Explorer: Ignored), never shown as syncing or waiting; a rescan follows what was marked
+    const marked = await markIgnored(l, now, ignores)
+    if (marked.changed) now = await scanNow(l)
+    if (marked.more) again = true
     noteSeen(now)
     waitingForSize = plan.waitingForSize
     await showIcons(l, now, up.files())
     recount(now, up.files())
+    counts = ignoredCount > 0 ? { ...counts, ignored: ignoredCount } : counts // absent = none: with nothing kept out the status is exactly what it was before F-430 part B
     // F-420 keep fix: what Windows has as kept is brought here (or said why not)
     keepUp(now)
     // Something waits to be still (being written or edited, a move being made): looked at again just after it may be, not only at the minute's pass (as local-sync does). Found by the
@@ -702,12 +752,73 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
     countsAt = new Date().toISOString()
   }
 
+  /**
+   * F-430 part B (Shubham, 5 Dec 2026: "currently ingored fiels shows sycning even if it is not sycnign whihc can give wrong message to the external fodler sync status"; "if file is ingoreed
+   * sycn status also should show ignored"): a file the ignore rules keep out stayed a plain file in the folder, which Explorer shows as waiting to sync for ever (proved 5 Dec:
+   * C:/saw/cloud-folder-20261205/ignored/). Each TOP-MOST kept-out item at the last look (a folder once, not what is in it; never a CRM item, never in "Removed in CRM") is given Windows'
+   * "excluded" mark (its files, and those made in it later, take it with it) and the app's "Ignored" icon: never "syncing" or "waiting", and never a green tick (that would say it is safe in
+   * the CRM). Bounded: EXCLUDE_PER_PASS a pass, no CRM call, a marked folder is not looked into again (the scan skips it, its changes ask for no pass), one a program holds waits (1 min,
+   * doubling to 30 min). One no longer kept out (renamed to a normal name, a rule taken away) loses the mark, so the write side sees it as new at the next pass.
+   */
+  async function markIgnored(l: NonNullable<typeof link>, entries: readonly ScanEntry[], ignores: { folder: string; text: string }[]): Promise<{ changed: boolean; more: boolean }> {
+    const rule = ignoreRule(ignores)
+    const ignored = (rel: string, dir: boolean) => (!dir && path.win32.basename(rel).toLowerCase() === '.driveignore') || rule(slashRel(rel), dir)
+    const t = Date.now()
+    const top: { rel: string; dir: boolean; excluded: boolean }[] = []
+    const include: string[] = []
+    const out = new Set<string>()
+    const inOut = (key: string) => {
+      for (let p = path.win32.dirname(key); p && p !== '.'; p = path.win32.dirname(p)) if (out.has(p)) return true
+      return false
+    }
+    for (const [rel, a] of entries) {
+      if (a === ATTR.INVALID || underRemoved(rel)) continue
+      const key = relKey(rel)
+      // a CRM item is the CRM's, whatever its name; what is inside a folder kept out goes with it
+      if (byRel.has(key) || inOut(key)) continue
+      const dir = (a & ATTR.DIRECTORY) !== 0
+      if (ignored(rel, dir)) {
+        out.add(key)
+        top.push({ rel, dir, excluded: isExcludedAttr(a) })
+      } else if (isExcludedAttr(a)) include.push(rel)
+    }
+    for (const key of [...excludeFails.keys()]) if (!out.has(key)) excludeFails.delete(key)
+    const due = top.filter(x => !x.excluded && (excludeFails.get(relKey(x.rel))?.next ?? 0) <= t)
+    const mark = due.slice(0, EXCLUDE_PER_PASS)
+    const unmark = include.slice(0, EXCLUDE_PER_PASS)
+    const done = new Set<string>()
+    if (mark.length) {
+      const r = await l.call<(number | { open: string })[]>('exclude', { rels: mark.map(x => x.rel), on: true }).catch(() => [] as (number | { open: string })[])
+      mark.forEach((x, k) => {
+        const key = relKey(x.rel)
+        if (r[k] === 0) {
+          done.add(key)
+          excludeFails.delete(key)
+          return
+        }
+        // a program holds it (or Windows said no): tried again later, never in a loop
+        const n = (excludeFails.get(key)?.n ?? 0) + 1
+        excludeFails.set(key, { n, next: t + Math.min(30 * 60_000, EXCLUDE_RETRY_MS * 2 ** (n - 1)) })
+      })
+    }
+    if (unmark.length) await l.call('exclude', { rels: unmark, on: false }).catch(() => undefined)
+    if (mark.length || unmark.length) o.log?.info(`cloud folder: ${done.size} item(s) the ignore rules keep out marked as ignored, ${unmark.length} no longer kept out`)
+    ignoredCount = top.length
+    ignoredTop = top.slice(0, ICONS_PER_PASS)
+    ignoredList = top.slice(0, PENDING_MAX).map(x => ({ name: path.win32.basename(x.rel), folder: path.win32.dirname(x.rel) === '.' ? '' : path.win32.dirname(x.rel), dir: x.dir }))
+    // a folder marked (now or before) is not looked into again: its files carry Windows' mark by themselves
+    skipDirs = top.filter(x => x.dir && (x.excluded || done.has(relKey(x.rel)))).map(x => x.rel)
+    return { changed: done.size > 0 || unmark.length > 0, more: due.length > mark.length || include.length > unmark.length }
+  }
+
   /** Explorer's custom icons (states.ts): an orange clock on a file that waits, a red x on one that failed; only what changed is sent to Windows, then the shell is told to redraw it. */
   async function showIcons(l: NonNullable<typeof link>, entries: readonly ScanEntry[], files: ReadonlyMap<string, UpFile>) {
     if (!icons) return
     const present = new Set(entries.map(e => relKey(e[0])))
     const want = new Map<string, { rel: string; state: IconState }>()
     for (const [, f] of files) if ((f.state === 'waiting' || f.state === 'failed') && present.has(relKey(f.rel))) want.set(relKey(f.rel), { rel: f.rel, state: f.state })
+    // F-430 part B: "Ignored" on what the ignore rules keep out (a folder once: what is in it has Windows' mark with it)
+    for (const x of ignoredTop) if (present.has(relKey(x.rel)) && !want.has(relKey(x.rel))) want.set(relKey(x.rel), { rel: x.rel, state: 'ignored' })
     const changes: { key: string; rel: string; state: IconState | null }[] = []
     for (const [key, w] of want) if (shown.get(key)?.state !== w.state) changes.push({ key, ...w })
     for (const [key, s] of shown) {
@@ -935,7 +1046,9 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
           const removable = unregister && !keepFiles ? removableCopies(state, await listedNow()) : []
           let r: { left?: string[] } | null
           try {
-            r = await l.call<{ left?: string[] }>('stop', { unregister, keepFiles, removable }, o.stopMs ?? STOP_MS, () => void Promise.resolve(worker?.terminate()).catch(() => undefined))
+            // F-420 restart fix: the folders it placed (its record): only they are pruned when they hold nothing
+            const ownDirs = unregister ? Object.values(state.items).filter(it => it.dir && !it.removed).map(it => it.rel) : []
+            r = await l.call<{ left?: string[] }>('stop', { unregister, keepFiles, removable, ownDirs }, o.stopMs ?? STOP_MS, () => void Promise.resolve(worker?.terminate()).catch(() => undefined))
           } catch (e) {
             if ((e as { timedOut?: boolean }).timedOut && worker) {
               endNow = false
@@ -979,6 +1092,7 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
       notes: [...upNotes.slice(0, 5), ...notes, ...pinNotes].slice(0, 20),
       pending,
       keeping,
+      ...(ignoredList.length > 0 ? { ignored: ignoredList } : {}),
       icons: icons ? icons.status() : null,
     }),
     retry: (rel?: string) => {

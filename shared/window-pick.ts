@@ -17,6 +17,22 @@ export type WindowSwap = 'here' | 'stay' | 'swap'
 export const DEFAULT_WINDOW_SWAP: WindowSwap = 'here'
 export const parseWindowSwap = (raw: unknown): WindowSwap => (raw === 'stay' || raw === 'swap' ? raw : DEFAULT_WINDOW_SWAP)
 
+/**
+ * F-433 (Shubham, 5 Dec 2026: "if I click on a chat which is already open in the chat window ... it takes me to that tab. It should swap the tab."): the address's `?agent=` read as a LINK, once per change of the address.
+ * A click in the sidebar list sets the address AND asks for the chat itself (Agents.tsx openAgent), but the router updates the address a moment AFTER the click: for one render the page still reads the OLD agent from it.
+ * The page used to judge "the address names an agent I have not handled" on every render, so in that render it took the old agent for a link, replaced the list's ask with it, and then took the new agent for a link
+ * too: a chat that was on screen in another window only got the keyboard (the "link" rule above), and the swap never happened. Now the address is judged only when it CHANGES from what was last read.
+ *  - `seen`: the agent the address named when it was last read (null: none, or not read yet).
+ *  - `linked`: the agent the page last put on screen by a click or a link.
+ *  - `agentId`: the address now; `known`: it is a chat of a floor this page lists (not yet, or of another door: it is looked at again when the floors change, as before).
+ * Returns null when there is nothing to do; else the new `seen` and the agent to put on screen as a link (null: none; a click already did it).
+ */
+export function linkRequest(seen: string | null, linked: string | null, agentId: string | null, known: boolean): { seen: string | null; request: string | null } | null {
+  if (agentId === seen) return null
+  if (agentId && !known) return null
+  return { seen: agentId, request: agentId && agentId !== linked ? agentId : null }
+}
+
 /** Where the ask came from: the sidebar list, a window's own bar (its selects), or a link. */
 export type PickFrom = 'list' | 'bar' | 'link'
 

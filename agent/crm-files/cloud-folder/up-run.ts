@@ -13,7 +13,9 @@ import { backRel, folderMoveRefusal, moveRefusal, planUp, retryAfterMs, slashRel
 
 // F-420 phase 2: the WRITE side's executor, on the agent's main thread (host.ts runs it inside each pass, this PC's own work first). The decisions are up.ts's (plan() of "This PC's folder");
 // this does them, through the CRM files service the drive uses (its rights, its names, Google Drive for big files), and every send goes through the service's upload / version, which record it
-// in the F-415 sync log (track()). A send that fails is tried again 1 min later, doubling to 2 h ("This PC's folder"'s rule); a refusal of the CRM is said in its own plain words.
+// in the F-415 sync log (track()). A send that fails is tried again 1 min later, doubling to 2 h ("This PC's folder"'s rule); a refusal of the CRM is said in its own plain words. A refusal the CRM gives
+// FOR GOOD (a file type it does not take, a right it does not give: isPermanent) cannot pass by waiting, so it is NOT sent again until the FILE changes (its size or write time), the person presses "Try again",
+// or REFUSED_WAIT_MS has passed, and it is kept across a restart of the app (an Update): found on Alter, 5 Dec 2026, where 195 refused .js files were sent again every minute and filled the sync log.
 //
 // THE GUARANTEE (as phase 1's for turning off): nothing here ever overwrites, frees or deletes a file of this PC. A file is only READ (to send it), RENAMED by the agent with Windows' rename that
 // never replaces (a changed copy kept beside the CRM's, a move the CRM refused put back), or told to Windows as in step (marked in sync / made a placeholder) AFTER it was sent and only while it
@@ -23,6 +25,24 @@ import { backRel, folderMoveRefusal, moveRefusal, planUp, retryAfterMs, slashRel
 export const ORPHAN_REASON = 'It is a copy of a CRM file the app has no record of (the CRM may have moved or deleted that file), so it is not sent up as a new file. Move it out of this folder to keep it.'
 /** Files sent at once. */
 const SENDS_AT_ONCE = 2
+/** How long a refusal the CRM gives for good is left alone when nothing changes (the file, or the person pressing "Try again"): hours, not minutes. */
+export const REFUSED_WAIT_MS = 6 * 3600_000
+/** The most refusals kept on disk (the oldest to be retried go first). */
+export const REFUSED_KEEP = 2_000
+
+/** One refusal for good, as kept on disk: which path (its key), the CRM's own words, the file as it was (size:write time) and when it may be tried again. */
+export interface RefusedRow {
+  key: string
+  why: string
+  sig: string
+  until: number
+}
+
+/** Where the refusals for good are kept across a restart (host.ts: a small file in the state folder). */
+export interface RefusedStore {
+  load(): RefusedRow[]
+  save(rows: RefusedRow[]): void
+}
 /** A file at a CRM file's place that the agent never placed is compared with the CRM's by its bytes only up to this size (a download); a bigger one is kept beside without comparing. */
 const COMPARE_MAX = 100 * 1024 * 1024
 
@@ -81,10 +101,21 @@ export interface UpRunner {
 
 const words = (e: unknown) => syncReason(e)
 
-export function createUpRunner(o: { pc: string; now?: () => number; stableMs?: number; log?: { info(m: string): void; warn(m: string): void } }): UpRunner {
+export function createUpRunner(o: { pc: string; now?: () => number; stableMs?: number; refused?: RefusedStore; log?: { info(m: string): void; warn(m: string): void } }): UpRunner {
   const now = o.now ?? Date.now
   const stableMs = o.stableMs ?? 10_000
-  const failures = new Map<string, { n: number; next: number; why: string; permanent: boolean }>()
+  const failures = new Map<string, { n: number; next: number; why: string; permanent: boolean; sig?: string }>()
+  // the refusals for good kept from before a restart: the same file, unchanged, is not sent again
+  for (const r of o.refused?.load() ?? []) failures.set(r.key, { n: 1, next: r.until, why: r.why, permanent: true, sig: r.sig })
+  let refusedDirty = false
+  const flushRefused = () => {
+    if (!refusedDirty || !o.refused) return
+    refusedDirty = false
+    const rows: RefusedRow[] = []
+    for (const [key, f] of failures) if (f.permanent && f.sig !== undefined) rows.push({ key, why: f.why, sig: f.sig, until: f.next })
+    rows.sort((a, b) => b.until - a.until)
+    o.refused.save(rows.slice(0, REFUSED_KEEP))
+  }
   const seenFiles = new Map<string, { size: number; mtime: number; since: number; rel: string; fresh: boolean }>()
   const seenDirs = new Map<string, number>()
   let files = new Map<string, UpFile>()
@@ -100,7 +131,7 @@ export function createUpRunner(o: { pc: string; now?: () => number; stableMs?: n
     return h.digest('hex')
   }
 
-  return {
+  const runner: UpRunner = {
     seen(entries, at) {
       lastLook = at
       const fk = new Set<string>()
@@ -146,23 +177,35 @@ export function createUpRunner(o: { pc: string; now?: () => number; stableMs?: n
       const names = (rel: string) => i.look.names.get(keyOf('windows', dirOf(slashRel(rel)))) ?? new Set<string>()
       // F-420 fixes (G15): what waits for a retry is forgotten once its file is not in the folder any more (the list never grows with files long gone)
       const present = new Set(i.entries.filter(e => e[1] !== 0xffffffff).map(e => k(e[0])))
-      for (const key of [...failures.keys()]) if (!present.has(key)) failures.delete(key)
+      for (const [key, f] of [...failures]) {
+        if (present.has(key)) continue
+        failures.delete(key)
+        if (f.permanent) refusedDirty = true
+      }
+      /** The file as it is now (size:write time): a refusal for good is tried again when this is not what was refused. */
+      const sigOf = (rel: string) => {
+        const e = entryOf.get(relKey(backRel(rel)))
+        return e ? `${e[2]}:${e[3]}` : ''
+      }
 
       /** One step on one path: skipped while it waits for its retry (its state says why), its failure counted and said. */
       const step = async (rel: string, fn: () => Promise<void>) => {
         const f = failures.get(k(rel))
-        if (f && f.next > now()) {
+        // a refusal for good waits for the FILE to change, for "Try again" (next = 0) or for the long wait; anything else waits for its 1 min, doubling
+        const changed = f !== undefined && f.permanent && f.sig !== undefined && f.sig !== sigOf(rel)
+        if (f && f.next > now() && !changed) {
           mark(rel, f.permanent ? 'failed' : 'waiting', f.why)
           return
         }
         try {
           await fn()
-          failures.delete(k(rel))
+          if (failures.delete(k(rel)) && f?.permanent) refusedDirty = true
         } catch (e) {
           const n = (f?.n ?? 0) + 1
           const permanent = isPermanent(e)
           const why = words(e)
-          failures.set(k(rel), { n, next: now() + retryAfterMs(n), why, permanent })
+          failures.set(k(rel), { n, next: now() + (permanent ? REFUSED_WAIT_MS : retryAfterMs(n)), why, permanent, sig: permanent ? sigOf(rel) : undefined })
+          if (permanent || f?.permanent) refusedDirty = true
           out.counts.failed++
           mark(rel, permanent ? 'failed' : 'waiting', why)
           o.log?.warn(`cloud folder: a send did not go through (${permanent ? 'refused' : 'tried again later'})`)
@@ -324,7 +367,7 @@ export function createUpRunner(o: { pc: string; now?: () => number; stableMs?: n
           let same = false
           if (pl && a.size !== null && e[2] === a.size && a.size <= COMPARE_MAX && !sendable(a.rel)) {
             const mine = await hashFile(abs(a.rel))
-            const theirs = await track(i.svc.syncLog, { direction: 'down', name: baseOf(a.rel), folder: dirOf(a.rel), size: a.size }, async () => {
+            const theirs = await track(i.svc.syncLog, { direction: 'down', via: 'folder', name: baseOf(a.rel), folder: dirOf(a.rel), size: a.size }, async () => {
               const r = await i.svc.file(a.id)
               const h = createHash('sha256')
               for await (const c of r.stream) h.update(c as Buffer)
@@ -366,7 +409,7 @@ export function createUpRunner(o: { pc: string; now?: () => number; stableMs?: n
         if (!e) return
         const sha = await hashFile(abs(rel))
         const name = baseOf(slashRel(rel))
-        const node = await i.svc.upload(parentId, name, driveType(name).type, createReadStream(abs(rel)), e[2])
+        const node = await i.svc.upload(parentId, name, driveType(name).type, createReadStream(abs(rel)), e[2], 'folder')
         i.state.items[node.id] = { rel: backRel(rel), dir: false, version: '', size: e[2], mtime: e[3], sha256: sha, settle: true }
         out.crmChanged = true
         out.counts.sent++
@@ -386,7 +429,7 @@ export function createUpRunner(o: { pc: string; now?: () => number; stableMs?: n
           next.delete(k(rel))
           return
         }
-        await i.svc.version(id, '', driveType(baseOf(slashRel(rel))).type, createReadStream(abs(rel)), e[2])
+        await i.svc.version(id, '', driveType(baseOf(slashRel(rel))).type, createReadStream(abs(rel)), e[2], 'folder')
         Object.assign(it, { version: '', size: e[2], mtime: e[3], sha256: sha, settle: true })
         out.crmChanged = true
         out.counts.sent++
@@ -436,4 +479,14 @@ export function createUpRunner(o: { pc: string; now?: () => number; stableMs?: n
       return out
     },
   }
+  // what a pass learned about refusals for good is written once, at its end (whichever way it ends)
+  const pass = runner.pass
+  runner.pass = async i => {
+    try {
+      return await pass(i)
+    } finally {
+      flushRefused()
+    }
+  }
+  return runner
 }

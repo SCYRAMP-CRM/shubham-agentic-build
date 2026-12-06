@@ -33,6 +33,7 @@ import type { ByteCache } from './byte-cache.ts'
 import { driveType } from '../drive/mime.ts'
 import { writeAtomic } from '../config.ts'
 import type { CrmPinMark, CrmUsersFiles } from '../../shared/crm-files.ts'
+import type { CrmSyncVia } from '../../shared/crm-sync.ts'
 import { createUsersSpace, USERS_REFUSALS, type UsersTree, type UsersTreeOptions } from './users-space.ts'
 
 // F-126: the CRM's files as a tree, for the page, for the Linux mount (in process) and for the Windows host's bridge. The CRM's own RECORDS decide what is a file and where it is
@@ -380,10 +381,11 @@ export interface CrmFilesService {
    * lookups (a folder's names) while it is the same, so asking about every file of a folder does not list the folders of its path again each time.
    */
   generation(): number
-  /** S7: the .driveignore rules (null when there is no spool). `defaults`: the built-in list of editor and system files (~$*, *.tmp, Thumbs.db, desktop.ini, .DS_Store, node_modules, *.crdownload) is on (the default). */
+  /** S7: the .driveignore rules (null when there is no spool). `defaults`: the built-in list (DEFAULT_PATTERNS in driveignore.ts: editor, temp and system files, version control, the tool folders of the common stacks, .env files) is on (the default). */
   ignore: { defaults(): boolean; setDefaults(on: boolean): void; rules: IgnoreRules } | null
-  upload(parent: string, name: string, type: string, stream: Readable, size: number): Promise<CrmNode>
-  version(id: string, name: string, type: string, stream: Readable, size: number): Promise<CrmNode>
+  /** `via` (F-429): where the transfer comes from, for the sync log; left out it is the drive's (the drive, the saves kept for it, a person's upload through the page). The CRM Files folder says 'folder'. */
+  upload(parent: string, name: string, type: string, stream: Readable, size: number, via?: CrmSyncVia): Promise<CrmNode>
+  version(id: string, name: string, type: string, stream: Readable, size: number, via?: CrmSyncVia): Promise<CrmNode>
   folder(parent: string, name: string): Promise<CrmNode>
   rename(id: string, name: string): Promise<CrmNode>
   move(id: string, to: string): Promise<CrmNode>
@@ -2179,7 +2181,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       return out.sort((a, b) => b.number - a.number)
     },
 
-    async upload(parent, name, type, stream, size) {
+    async upload(parent, name, type, stream, size, via) {
       try {
         checkSize(size)
         needName(name)
@@ -2190,20 +2192,20 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
         const pn = await nodeOf(parent)
         await needRight(pn, 'upload', 'add files')
         await needFree(parent, name)
-        return await track(o.syncLog, { direction: 'up', name, folder: pn.name, size }, async () => recordNew(parent, name, type, size, await pushToDrive(name, type, stream, size, personal ? usersShare() : true)))
+        return await track(o.syncLog, { direction: 'up', via: via ?? 'drive', name, folder: pn.name, size }, async () => recordNew(parent, name, type, size, await pushToDrive(name, type, stream, size, personal ? usersShare() : true)))
       } catch (e) {
         discard(stream, size)
         throw e
       }
     },
 
-    async version(id, name, type, stream, size) {
+    async version(id, name, type, stream, size, via) {
       try {
         checkSize(size)
         if (name) needName(name)
         const { f, node } = await findFile(id)
         await needRight(node, 'version', 'save a new version of this file')
-        return await track(o.syncLog, { direction: 'up', name: name || f.fileName, folder: '', size }, async () => recordVersion(id, type, size, await pushToDrive(name || f.fileName, type || f.fileType || '', stream, size, id.startsWith('ufile:') ? usersShare() : true)))
+        return await track(o.syncLog, { direction: 'up', via: via ?? 'drive', name: name || f.fileName, folder: '', size }, async () => recordVersion(id, type, size, await pushToDrive(name || f.fileName, type || f.fileType || '', stream, size, id.startsWith('ufile:') ? usersShare() : true)))
       } catch (e) {
         discard(stream, size)
         throw e

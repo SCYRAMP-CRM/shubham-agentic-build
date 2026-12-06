@@ -2,24 +2,25 @@ import type { ChatUserItem } from './chat.ts'
 import { markClusters, type ChatRow } from './chat-rows.ts'
 import { hiddenByFilter, relayOfItem } from './relay-kind.ts'
 
+// F-434 (Shubham, 5 Dec 2026: "In all the chats always keep only you and this chat as default. Currently I have to switch from all messages to only you and this chat."): the default is now "Only you and this chat"; "All messages" is one tap away, per chat.
 // F-367: the chat's filter, "All messages" | "Only you and this chat". It takes the messages other chats and the app typed into a chat out of what is drawn, and puts ONE slim line where each run of them was ("3 messages from
 // other chats hidden · Show") that opens them in place. It works on the rows the page already made (src/chat/delivery-rows.ts), so a message he sent (still waiting, or its echo) is never touched, and it touches only
 // messages of a class shared/relay-kind.ts says is not him: his own words, his orders and answers, the chat's answers, its tool work, its questions and approvals (AskUserQuestion cards), notices, media and the
 // "Not sent" status are never hidden. "Waiting for you" is not a chat row at all (it is the goal's own row), so this cannot reach it. Pure.
 
 export type RelayFilter = 'all' | 'only-you'
-export const DEFAULT_RELAY_FILTER: RelayFilter = 'all'
+export const DEFAULT_RELAY_FILTER: RelayFilter = 'only-you'
 export const RELAY_FILTER_CHOICES: readonly { value: RelayFilter; label: string }[] = [
   { value: 'all', label: 'All messages' },
   { value: 'only-you', label: 'Only you and this chat' },
 ]
-export const parseRelayFilter = (v: unknown): RelayFilter => (v === 'only-you' ? 'only-you' : DEFAULT_RELAY_FILTER)
+export const parseRelayFilter = (v: unknown): RelayFilter => (v === 'all' || v === 'only-you' ? v : DEFAULT_RELAY_FILTER)
 
-/** The saved choices, per chat (the agent's id): anything that is not a known choice for a text id is left out, so a damaged saving can only mean "all". */
+/** The saved choices, per chat (the agent's id): anything that is not a known choice for a text id is left out, so a damaged saving can only mean the default ("Only you and this chat"). Only a choice that is not the default is kept (a saving made before F-434 holds only "only-you" entries: they are the default now and read the same). */
 export function parseRelayFilters(raw: unknown): Record<string, RelayFilter> {
   const out: Record<string, RelayFilter> = {}
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return out
-  for (const [id, v] of Object.entries(raw)) if (id && id.length <= 80 && v === 'only-you') out[id] = 'only-you'
+  for (const [id, v] of Object.entries(raw)) if (id && id.length <= 80 && (v === 'all' || v === 'only-you') && v !== DEFAULT_RELAY_FILTER) out[id] = v
   return out
 }
 

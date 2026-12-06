@@ -78,6 +78,8 @@ export const NOT_RUNNABLE: Readonly<Record<string, string>> = Object.freeze({
   'chrome-profiles': 'You do this yourself: it is a sign-in.',
   'github-accounts': 'You do this yourself: it is a sign-in.',
   'aws-sign-in': 'You do this yourself: it is a sign-in, and no agent types or sees an AWS key.',
+  // F-431: step 3 copies the app's files from GitHub into this PC's own folder: by hand or with its double-click file, never from the app's page.
+  repo: 'By hand, or with the double-click file: it copies the app’s files from GitHub into this PC’s own folder.',
   'shubham-agentic': 'By hand with Install.cmd: it restarts the app, so it is not run from the app’s own page.',
   join: 'You do this yourself: both screens show a number you compare.',
   claude: 'You do this yourself: it is your own CRM sign-in.',

@@ -72,6 +72,8 @@ export interface CloudHostOptions {
 export type CloudPending = NonNullable<CrmCloudStatus['pending']>[number]
 /** F-420 keep fix: a kept file whose bytes are not here (yet). */
 export type CloudKeeping = NonNullable<CrmCloudStatus['keeping']>[number]
+/** F-430 part B: an item the ignore rules keep out, as the status lists it. */
+export type CloudIgnored = NonNullable<CrmCloudStatus['ignored']>[number]
 
 /** What host.ts needs of a worker thread (a pretend one in the tests). */
 export interface WorkerLike {
@@ -93,6 +95,8 @@ export interface CloudHostStatus {
   countsAt?: string | null
   pending?: CloudPending[]
   keeping?: CloudKeeping[]
+  /** F-430 part B: what the ignore rules keep out (at most 50; counts.ignored has how many). */
+  ignored?: CloudIgnored[]
   icons?: CrmCloudStatus['icons']
 }
 

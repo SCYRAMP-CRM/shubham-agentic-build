@@ -23,6 +23,8 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { duplexPair, type Duplex } from 'node:stream'
 import { UPDATE_EXIT_CODE } from '../shared/build.ts'
+import { ANOTHER_AGENT_EXIT_CODE } from '../shared/build.ts'
+import { acquireInstance, type Instance } from './instance-lock.ts'
 import { portAnswers } from './guard-reach.ts'
 import { AGENT_API_PREFIX, type AgentSettings, type AgentState, type DeviceInfo, type HostOs, type JoinState, type ScreenVia } from '../shared/agent-api.ts'
 import { agenticOff, createAgentic } from './agentic/index.ts'
@@ -1417,6 +1419,12 @@ if (import.meta.main) {
   let uiTailnet: UiServer | null = null
   let logsDir: string | null = null
   let exiting = false
+  // 5 Dec 2026: this process's hold on the state folder (agent/instance-lock.ts), let go of first thing in every way out of here.
+  let instance: Instance | null = null
+  const letGoOfFolder = () => {
+    if (instance?.held) instance.release()
+    instance = null
+  }
   // Each step of a stop gets so long, so one that never settles can't keep the process (agent/exit-watchdog.ts).
   const within = async (what: string, step: Promise<unknown> | undefined, ms: number) => {
     let timer: NodeJS.Timeout | undefined
@@ -1452,6 +1460,7 @@ if (import.meta.main) {
       log.error(`while stopping: ${message(e)}`)
       code ||= 1
     }
+    letGoOfFolder()
     await within('closing the log', closeLog(), 2000)
     // F-058: not process.exit(): it waits for worker threads, and one stuck in a call into Windows
     // holds it (and loses the code 75 an update needs). Everything is closed by now.
@@ -1486,6 +1495,22 @@ if (import.meta.main) {
     logsDir = config.paths.logs
     // SAD_LOG_LEVEL=debug for the detail (links, streams; the app's own screen's logged-only input).
     initLog({ dir: config.paths.logs, level: process.env.SAD_LOG_LEVEL === 'debug' ? 'debug' : undefined })
+    // 5 Dec 2026 (two supervisors on Shubham_Alter each ran an agent): ONE agent per state folder, settled BEFORE anything below touches what the serving agent owns (the drive's, the cloud folder's and the pool's stop markers and
+    // crash counters, the spool, the build's own looks at GitHub). The second one leaves with ONE line and the code ANOTHER_AGENT_EXIT_CODE; the guard then finds the first one answering and watches it, the new start.sh waits 5 minutes.
+    // A lock whose process is gone (or that was not written to for 10 minutes) is taken over (agent/instance-lock.ts); an agent from before this lock, or any program, that answers on the API port counts the same.
+    instance = await acquireInstance(config.paths.agent, { onLost: holder => log.warn(`the state folder's lock is now pid ${holder?.pid ?? '?'}'s, not this agent's`) })
+    if (!instance.held) {
+      const by = instance.holder
+      log.warn(`not starting: another agent already serves this state folder${by ? ` (pid ${by.pid}, since ${new Date(by.startedAt).toISOString()})` : ''}; this one (pid ${process.pid}) leaves with code ${ANOTHER_AGENT_EXIT_CODE} and has touched nothing`)
+      await closeLog()
+      hardExit(ANOTHER_AGENT_EXIT_CODE)
+    }
+    if (await portAnswers(config.ports.api, 800).catch(() => false)) {
+      letGoOfFolder()
+      log.warn(`not starting: something already answers on 127.0.0.1:${config.ports.api} (an agent from before the lock, or another program); this one (pid ${process.pid}) leaves with code ${ANOTHER_AGENT_EXIT_CODE} and has touched nothing`)
+      await closeLog()
+      hardExit(ANOTHER_AGENT_EXIT_CODE)
+    }
     // F-418 (D3): a wrong "crmDriveMethod" does not stop the agent: one plain line naming the key, and the drive card shows it as a notice.
     if (config.crmDriveMethodNote) rootLog.error(config.crmDriveMethodNote)
     // F-020: which build this is, its updates, and Publish on the hub where Dev is beside it.
@@ -1598,6 +1623,7 @@ if (import.meta.main) {
     process.send?.({ t: 'ready', apiPort: agent.apiPort })
   } catch (e) {
     log.error(message(e))
+    letGoOfFolder()
     await closeLog()
     process.exit(1)
   }

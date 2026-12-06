@@ -97,7 +97,19 @@ export interface CrmCloudStatus {
    * The folders and files the agent placed from the CRM, and (phase 2) the files of the write side: syncing (going up), waiting (up later by itself), failed (not up by itself). Phase 2 counts
    * them again after every pass, and a pass follows every change in the folder within seconds (`countsAt` says when).
    */
-  counts: { folders: number; files: number; cloudOnly: number; onThisPc: number; kept: number; waitingForSize: number; syncing?: number; waiting?: number; failed?: number }
+  counts: {
+    folders: number
+    files: number
+    cloudOnly: number
+    onThisPc: number
+    kept: number
+    waitingForSize: number
+    syncing?: number
+    waiting?: number
+    failed?: number
+    /** F-430 part B (optional): files and folders the ignore rules keep out of the CRM (built-in list and .driveignore), found at the last look; a kept-out folder counts ONCE (not what is in it). Never counted as syncing or waiting. */
+    ignored?: number
+  }
   /** F-420 phase 2: when the counts were made. */
   countsAt?: string | null
   /** A registration left behind that the one button removes; null when there is none. */
@@ -129,6 +141,17 @@ export interface CrmCloudStatus {
   finishingAfter?: 'turn-off' | 'start'
   /** F-420 keep fix (optional): kept files whose bytes are not here yet: on their way, or not brought and why (at most 50). Empty: every kept file is here. */
   keeping?: CrmCloudKeeping[]
+  /** F-430 part B (optional): what the ignore rules keep out, as Explorer shows it ("Ignored: not sent to the CRM"): at most 50 (counts.ignored has how many). */
+  ignored?: CrmCloudIgnored[]
+}
+
+/** F-430 part B: a file or folder the ignore rules keep out of the CRM (never sent; Explorer shows it as Ignored, never as syncing or as a green tick). */
+export interface CrmCloudIgnored {
+  name: string
+  /** Its folder inside the cloud folder ('' = the top). */
+  folder: string
+  /** A folder (what is in it is kept out with it, and not listed). */
+  dir: boolean
 }
 
 /**

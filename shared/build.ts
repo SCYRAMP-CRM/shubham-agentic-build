@@ -5,8 +5,19 @@
 
 export const BUILD_REPO = 'https://github.com/bztechserver-droid/shubham-agentic-build.git'
 
+// F-431: where the build repository lives NOW: an organisation (GitHub answers the old address above with a redirect to it, so a clone from either works). The Setup step "Get the Shubham Agentic repository" and
+// its double-click file name THIS address. BUILD_REPO above is left as it was because the agent's publish (agent/scripts/publish.ts) clones and pushes through it.
+export const BUILD_REPO_CANONICAL = 'https://github.com/SCYRAMP-CRM/shubham-agentic-build.git'
+
 /** The agent exits with this when asked to update; Start.cmd then pulls the new build and starts it again. */
 export const UPDATE_EXIT_CODE = 75
+
+/**
+ * 5 Dec 2026: an agent that finds ANOTHER agent already serving this state folder (agent/instance-lock.ts) or this API port leaves with this code, after ONE log line, before it has touched anything.
+ * The guard (Guard.cmd) just looks again (its probe then finds the other agent answering and it watches that one: agent/guard/supervisor.ts); the new start.sh waits 5 minutes before it starts again, an old one starts again after its 5 seconds.
+ * (78 is EX_CONFIG in sysexits.h, which nothing else here uses: not 75, which is the update, not 0, which is a plain restart.)
+ */
+export const ANOTHER_AGENT_EXIT_CODE = 78
 
 // F-348 (Shubham: "make a restart button also asap in the next publish"): a PLAIN restart of the app. Under Start.cmd / the guard the app is started again on ANY exit; only the code 75 runs the update step first (agent/guard/supervisor.ts), so a plain
 // restart leaves with this code and pulls nothing. Chats live in the chat host (its own process), which a plain restart never touches.

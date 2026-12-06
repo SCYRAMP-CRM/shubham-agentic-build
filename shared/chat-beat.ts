@@ -245,23 +245,61 @@ export function lastLineOf(text: string): string {
   return lines.length ? lines[lines.length - 1] : ''
 }
 
-/** The small chip in a chat window's title bar: null when there is nothing to say (off). Fixed words and a clock time only. */
-export function beatChipText(v: ChatBeatView, now: number, clock: (ms: number) => string): string | null {
+/**
+ * F-432 (Agent 14's Q6): WHEN the next beat of a chat that is beating comes, as ONE rule for the status row of the dialog AND the chip in the window's title bar, so they can never say two numbers or two things. `lookAt` is the app
+ * heartbeat's own next look (GET /beats `nextLookAt`: a due goals beat is given at that look), when the agent says it; `engineOn` is whether the app's own heartbeat is on. In this order: the app heartbeat off = no beat will come (no time);
+ * the chat is not idle = when it is idle; a look still ahead that the chat is due by = the beat comes at THAT check; the time already passed = due (at the next check); else its earliest time.
+ */
+export type NextBeat = { kind: 'off' } | { kind: 'idle' } | { kind: 'check'; at: number } | { kind: 'due' } | { kind: 'earliest'; at: number }
+export function nextBeatOf(v: Pick<ChatBeatView, 'nextAt'>, now: number, lookAt: number | null = null, engineOn = true): NextBeat {
+  if (!engineOn) return { kind: 'off' }
+  if (v.nextAt === null) return { kind: 'idle' }
+  if (lookAt !== null && lookAt > now && v.nextAt <= lookAt) return { kind: 'check', at: lookAt }
+  if (v.nextAt <= now) return { kind: 'due' }
+  return { kind: 'earliest', at: v.nextAt }
+}
+
+/** The small chip in a chat window's title bar: null when there is nothing to say (off). Fixed words and a clock time only; the time and the words are nextBeatOf's, the same as the dialog's row. */
+export function beatChipText(v: ChatBeatView, now: number, clock: (ms: number) => string, lookAt: number | null = null, engineOn = true): string | null {
   if (!v.enabled) return null
   if (v.state === 'paused') return 'Heartbeat paused'
   if (v.state === 'held') return 'Heartbeat held'
-  if (v.nextAt === null) return 'Heartbeat on'
-  return v.nextAt <= now ? 'Heartbeat due' : `Heartbeat · next about ${clock(v.nextAt)}`
+  const next = nextBeatOf(v, now, lookAt, engineOn)
+  switch (next.kind) {
+    case 'check':
+      return `Heartbeat · next about ${clock(next.at)}`
+    case 'earliest':
+      return `Heartbeat · earliest ${clock(next.at)}`
+    case 'due':
+      return 'Heartbeat due'
+    case 'off':
+      return 'Heartbeat · app off'
+    default:
+      return 'Heartbeat on'
+  }
 }
 
-/** The line under the switch in the chat's dialog: what the heartbeat is doing now, in fixed words and numbers. */
-export function beatStatusLine(v: ChatBeatView, now: number, clock: (ms: number) => string): string {
+/**
+ * The line under the switch in the chat's dialog, and the hover sentence of the chip: what the heartbeat is doing now, in fixed words and numbers. F-432 (Agent 14's F3): the next-beat sentence is built from nextBeatOf, the SAME rule as the chip
+ * and the status row, so it can never name another time than they do: it is told the app heartbeat's next look and whether that heartbeat is on, like beatChipText.
+ */
+export function beatStatusLine(v: ChatBeatView, now: number, clock: (ms: number) => string, lookAt: number | null = null, engineOn = true): string {
   if (!v.enabled) return 'Off. The app types nothing into this chat on its own.'
   const counted = `${v.beatsToday} of ${v.dailyCap} beats today`
   const last = v.lastBeatAt === null ? 'no beat yet' : `last beat ${clock(v.lastBeatAt)}`
   if (v.state === 'paused') return `Paused. ${v.why ?? ''} It stays paused until you resume it. ${counted}; ${last}.`.replace(/\s+/g, ' ')
   if (v.state === 'held') return `${v.why ?? 'Held.'} It carries on by itself when that is no longer so. ${counted}; ${last}.`
-  const next = v.nextAt === null ? 'The next beat comes once the chat has been idle long enough.' : v.nextAt <= now ? 'The next beat comes at the next look of the app, as long as the chat is idle.' : `The next beat comes about ${clock(v.nextAt)}, if the chat is idle then.`
+  const n = nextBeatOf(v, now, lookAt, engineOn)
+  const next =
+    n.kind === 'off'
+      ? "The app's own heartbeat is off, so no beat comes."
+      : n.kind === 'idle'
+        ? 'The next beat comes once the chat has been idle long enough.'
+        : n.kind === 'due'
+          ? "The next beat comes at the app's next check, as long as the chat is idle."
+          : n.kind === 'check'
+            ? `The next beat comes at the app's next check, about ${clock(n.at)}, if the chat is idle then.`
+            : `The earliest the next beat can come is ${clock(n.at)}, at the app's first check after it, if the chat is idle then.`
   return `On. ${next} ${counted}; ${last}.`
 }
 

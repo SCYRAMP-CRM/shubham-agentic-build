@@ -28,5 +28,10 @@ while [ -z "$stopping" ]; do
   child=
   [ -n "$stopping" ] && break
   [ "$code" -eq 75 ] && bash ./update.sh >> "$LOG" 2>&1
+  # 78: another agent already serves this state folder (the guard's, or another copy of this script's: agent/instance-lock.ts). Starting again at once would only start the second one again, every 5 seconds for ever:
+  # wait 5 minutes first, in 5 s steps so a stop is still heard at once.
+  if [ "$code" -eq 78 ]; then
+    for _ in $(seq 60); do [ -n "$stopping" ] && break; sleep 5; done
+  fi
   sleep 5
 done

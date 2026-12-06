@@ -34,8 +34,97 @@ export interface DriveignoreRule {
 /** Folder (relative, "" = root) → that folder's .driveignore rules, in file order. */
 export type RulesByFolder = Map<string, DriveignoreRule[]>
 
-/** The built-in, switchable defaults (editor lock files, temp files, OS cruft, dependency folders, half-finished downloads). */
-export const DEFAULT_PATTERNS: readonly string[] = ['~$*', '*.tmp', 'Thumbs.db', 'desktop.ini', '.DS_Store', 'node_modules', '*.crdownload']
+/**
+ * The built-in, switchable defaults. F-428 (Shubham, 5 Dec): the dependency, build-cache and version-control folders of the common stacks never come to the CRM by default.
+ * Only a name that is UNAMBIGUOUSLY a tool's own artefact is here: a plain word a person may also use for a real folder (build, dist, out, target, bin, obj, lib, vendor, env, tmp, cache, coverage, Pods)
+ * is NOT, and an owner who wants one adds it with the "+" rule button. Names match at any depth, whole name only (`.git` is not `.github`, `.gitignore` or `my.git.docx`). A name already in the CRM stays there.
+ */
+export const DEFAULT_PATTERNS: readonly string[] = [
+  // editor lock files, temp files, OS cruft, half-finished downloads (the original list; node_modules is in the JavaScript group)
+  '~$*',
+  '*.tmp',
+  'Thumbs.db',
+  'desktop.ini',
+  '.DS_Store',
+  '*.crdownload',
+  // version control: the repository's own folder (a file in a git worktree or submodule)
+  '.git',
+  '.svn',
+  '.hg',
+  '.bzr',
+  // JavaScript / TypeScript: installed packages, framework build output and caches, tool logs
+  'node_modules',
+  'bower_components',
+  'jspm_packages',
+  '.pnpm-store',
+  '.next',
+  '.nuxt',
+  '.output',
+  '.svelte-kit',
+  '.astro',
+  '.turbo',
+  '.parcel-cache',
+  '.vite',
+  '.angular',
+  '.expo',
+  '.docusaurus',
+  '.vercel',
+  '.netlify',
+  '.nyc_output',
+  '.eslintcache',
+  '*.tsbuildinfo',
+  'npm-debug.log*',
+  'yarn-error.log*',
+  // Python: virtual environments, byte code, tool caches, packaging output
+  '__pycache__',
+  '*.pyc',
+  '*.pyo',
+  '.venv',
+  'venv',
+  '__pypackages__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.hypothesis',
+  '.tox',
+  '.nox',
+  '.eggs',
+  '*.egg-info',
+  '.ipynb_checkpoints',
+  '.coverage',
+  // Java, Android, Flutter, Xcode: compiled classes and the build tools' own folders
+  '.gradle',
+  '*.class',
+  '.dart_tool',
+  'DerivedData',
+  // Ruby, Haskell, Elm: installed gems and packages
+  '.bundle',
+  '.stack-work',
+  'elm-stuff',
+  // infrastructure tools: local state and generated output
+  '.terraform',
+  '.terragrunt-cache',
+  '*.tfstate',
+  '*.tfstate.*',
+  '.serverless',
+  '.aws-sam',
+  'cdk.out',
+  '.vagrant',
+  // editors and IDEs: per-person settings and caches
+  '.idea',
+  '.vs',
+  '*.suo',
+  // other tools' generic dot caches
+  '.cache',
+  '.sass-cache',
+  // secrets: a .env file holds keys and passwords, so it stays on this PC; the files that only SHOW the names (example, sample, template, dist) are normal files and go to the CRM
+  '.env',
+  '.env.*',
+  '!.env.example',
+  '!.env.sample',
+  '!.env.template',
+  '!.env.dist',
+]
 
 // ---- parsing -------------------------------------------------------------------------------------------------------
 

@@ -36,7 +36,7 @@ export interface IgnoreRules {
 
 export interface IgnoreRulesOptions {
   source: () => IgnoreSource | null
-  /** The built-in defaults (~$*, *.tmp, Thumbs.db, desktop.ini, .DS_Store, node_modules, *.crdownload): on unless the person turned them off. */
+  /** The built-in defaults (DEFAULT_PATTERNS in driveignore.ts: editor, temp and system files, version control, the tool folders of the common stacks, .env files): on unless the person turned them off. */
   defaults: () => boolean
   now?: () => number
   /** How long what was read is trusted (ms, default 30 s). */
@@ -134,7 +134,7 @@ export function createIgnoreRules(o: IgnoreRulesOptions): IgnoreRules {
         built = null
         return null
       }
-      return `A .driveignore rule (or the built-in list of editor and system files) keeps “${name}” on this PC only: it is not sent to the CRM.`
+      return `A .driveignore rule (or the built-in list: tool folders, editor and system files, .env files) keeps “${name}” on this PC only: it is not sent to the CRM.`
     },
   }
 }

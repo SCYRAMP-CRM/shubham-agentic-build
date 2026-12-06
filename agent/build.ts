@@ -33,12 +33,15 @@ const PUBLISHED_MARK = 'PUBLISHED '
 /** obcbd: what any caller but the owner's own page hears when it asks to skip the checks. */
 const SKIP_REFUSED = 'Skip tests and publish is the owner’s own choice, made by hand on the Build page. This channel can only Test and publish.'
 const DEV_EVERY_MS = 20_000
+/** 5 Dec 2026: how long an Update that is going to restart the app waits for a look at GitHub that is in flight, before it stops that look. */
+const FETCH_SETTLE_MS = 5_000
 
-export type Git = (args: string[], cwd: string) => Promise<{ code: number; stdout: string; stderr: string }>
+/** `signal` (optional, 5 Dec 2026): stops the git process (a look at GitHub that must not outlive the app: see createBuild's stopLooking). A fake with two parameters is still a Git. */
+export type Git = (args: string[], cwd: string, signal?: AbortSignal) => Promise<{ code: number; stdout: string; stderr: string }>
 
-export const runGit: Git = (args, cwd) =>
+export const runGit: Git = (args, cwd, signal) =>
   new Promise(resolve => {
-    execFile('git', args, { cwd, windowsHide: true, timeout: GIT_TIMEOUT_MS, maxBuffer: 256 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile('git', args, { cwd, windowsHide: true, timeout: GIT_TIMEOUT_MS, maxBuffer: 256 * 1024 * 1024, ...(signal ? { signal } : {}) }, (err, stdout, stderr) => {
       const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? ((err as { code: number }).code) : 1) : 0
       resolve({ code, stdout: String(stdout), stderr: String(stderr) })
     })
@@ -119,6 +122,8 @@ export interface BuildOptions {
   /** Tests: how long an update waits for idle chats before it asks (10 min), and how often it looks (5 s). */
   hostWaitMs?: number
   hostPollMs?: number
+  /** Tests: how long the restart waits for a look at GitHub in flight (5 s) before it stops it. */
+  fetchSettleMs?: number
   /**
    * F-173a: who may press Update (POST /update) and cancel it (POST /update-cancel) from a route. Shubham's order ob12b (22 Nov 2026): it answers WHAT the caller is (auth/types.ts updateRights, wired by main.ts):
    * the OWNER (the first owner by id, or the PC's own program: as before, with force and cancel) or a PERSON (any other signed-in person while the owner's switch is on: the guards below apply, no force, no cancel),
@@ -315,6 +320,9 @@ export function createBuild(o: BuildOptions): Build {
   let hostWait: { since: number; ask: boolean } | null = null
   let hostTimer: NodeJS.Timeout | null = null
   let checking: Promise<BuildInfo> | null = null
+  /** 5 Dec 2026: the fetch of the look in flight (to stop it), and whether looks have been given up for good because the app is about to restart for an Update. */
+  let fetchAbort: AbortController | null = null
+  let lookingStopped = false
 
   const info = (): BuildInfo => ({
     kind,
@@ -343,8 +351,16 @@ export function createBuild(o: BuildOptions): Build {
   async function checkNow(): Promise<BuildInfo> {
     void devStatus().catch(() => {})
     if (kind !== 'build' || !isClone) return info()
+    const stateBefore = update.state
     update.state = 'checking'
-    const fetched = await git(['fetch', '--quiet', 'origin', 'main'], o.root)
+    const stop = (fetchAbort = new AbortController())
+    const fetched = await git(['fetch', '--quiet', 'origin', 'main'], o.root, stop.signal)
+    if (fetchAbort === stop) fetchAbort = null
+    // The app is restarting for an Update and stopped this look: nobody asked for its answer and it says nothing (no "couldn't reach" for a look that was ended on purpose).
+    if (stop.signal.aborted) {
+      update.state = stateBefore
+      return info()
+    }
     update.checkedAt = new Date().toISOString()
     if (fetched.code !== 0) {
       update.state = 'failed'
@@ -382,6 +398,9 @@ export function createBuild(o: BuildOptions): Build {
   }
 
   function check(): Promise<BuildInfo> {
+    // 5 Dec 2026: from the moment an Update is going to restart the app, no look at GitHub starts (the start, the 15 minutes and Check now all come here): it would be running
+    // in a git process that outlives this one, while Update.cmd's pull runs. What they report is what is known.
+    if (lookingStopped) return Promise.resolve(info())
     checking ??= checkNow().finally(() => {
       checking = null
     })
@@ -531,6 +550,33 @@ export function createBuild(o: BuildOptions): Build {
     log?.warn(`updating: held while it waited for the chats, so the update stops here and nothing was cut; press Update again once nothing holds it: ${why.join('; ')}`)
   }
 
+  /**
+   * 5 Dec 2026 (Update on Shubham_Alter failed now and then with "fatal: Cannot fast-forward to multiple branches"): the app is about to exit for an Update, and Update.cmd's
+   * pull starts a second after. A look at GitHub still running at that moment is a git process that OUTLIVES this app (nothing ends it when the app exits) and writes the
+   * folder's FETCH_HEAD at the same time as the pull's own fetch: two fetches, two "for merge" lines, and the pull refuses. So: no look starts from here (the start-up look, the
+   * 15 minutes and Check now all go through check()), one in flight is let finish for up to FETCH_SETTLE_MS, and a slower one is ended. One look at a time per process was
+   * already so (`checking`); this is the one between the app and its Update.
+   */
+  async function stopLooking(): Promise<void> {
+    lookingStopped = true
+    const inflight = checking
+    if (!inflight) return
+    const over = inflight.then(() => true, () => true)
+    const wait = o.fetchSettleMs ?? FETCH_SETTLE_MS
+    let timer: NodeJS.Timeout | undefined
+    const done = await Promise.race([over, new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), wait); timer.unref() })])
+    clearTimeout(timer)
+    if (done) return
+    log?.warn(`updating: a look at GitHub was still running after ${wait / 1000} s: it is ended before the restart`)
+    fetchAbort?.abort()
+    // Its git process is told to end; a moment for it to go (bounded: never a hang).
+    await Promise.race([over, new Promise<void>(resolve => { setTimeout(resolve, 1000).unref() })])
+  }
+  /** The update did not restart the app after all (held, or the restart failed): the looks at GitHub go on as before. */
+  function resumeLooking() {
+    lookingStopped = false
+  }
+
   function go(retire: ChatHostGate | null, strict = false, hold?: UpdateHold) {
     if (hostTimer) clearInterval(hostTimer)
     hostTimer = null
@@ -576,16 +622,26 @@ export function createBuild(o: BuildOptions): Build {
       }
       // An automatic update has no answer to send first: it restarts at once, so the window after the last look stays as short as it can.
       if (hold) {
-        if (heldAt('right before the restart')) return
-        return o.restart(UPDATE_EXIT_CODE)
+        await stopLooking()
+        if (heldAt('right before the restart')) return resumeLooking()
+        try {
+          return o.restart(UPDATE_EXIT_CODE)
+        } catch (e) {
+          resumeLooking()
+          throw e
+        }
       }
       setTimeout(() => {
-        try {
-          if (heldAt('right before the restart')) return
-          o.restart(UPDATE_EXIT_CODE)
-        } catch (e) {
-          log?.warn(`updating: the restart failed: ${e instanceof Error ? e.message : String(e)}`)
-        }
+        void (async () => {
+          try {
+            await stopLooking()
+            if (heldAt('right before the restart')) return resumeLooking()
+            o.restart(UPDATE_EXIT_CODE)
+          } catch (e) {
+            resumeLooking()
+            log?.warn(`updating: the restart failed: ${e instanceof Error ? e.message : String(e)}`)
+          }
+        })()
       }, 300).unref()
     })().catch((e: unknown) => log?.warn(`updating: stopped by an error, nothing more was done: ${e instanceof Error ? e.message : String(e)}`))
   }

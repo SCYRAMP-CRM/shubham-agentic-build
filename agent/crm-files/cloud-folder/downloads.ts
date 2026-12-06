@@ -120,7 +120,7 @@ export function createDownloads(o: DownloadsOptions): Downloads {
       return !(place.crmAt && now.modifiedAt && now.modifiedAt !== place.crmAt)
     }
     try {
-      await track(svc.syncLog, { direction: 'down', name: place.name, folder: place.folder, size: a.size }, async t => {
+      await track(svc.syncLog, { direction: 'down', via: 'folder', name: place.name, folder: place.folder, size: a.size }, async t => {
         while (pos < end) {
           if (closed || cancelled.has(a.transfer)) {
             t?.cancel()

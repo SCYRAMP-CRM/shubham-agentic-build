@@ -35,7 +35,7 @@
 //   GET  /removed                       -> { removed: CrmRemovedProject[] }   (S6: projects whose access was removed; the drive shows them in an "Access removed" folder with what is still on this PC for them)
 //   POST /removed/dismiss { id }        -> the same   (forget one entry; nothing is deleted)
 //   GET  /ignore                        -> { defaults: boolean, keptHere: number }   (S7: the built-in .driveignore defaults are on; how many saves are kept on this PC only by a rule)
-//   POST /ignore { defaults: boolean }  -> the same   (switch the built-in defaults: ~$*, *.tmp, Thumbs.db, desktop.ini, .DS_Store, node_modules, *.crdownload)
+//   POST /ignore { defaults: boolean }  -> the same   (switch the built-in defaults: the list in agent/crm-files/driveignore.ts, F-428: editor, temp and system files, version control, the dependency and build-cache folders of the common stacks, .env files)
 //   POST /spool/retry  { id?: string }  -> { entries, retried }   (try one waiting save again now, or all of them when no id; a refused one is tried again too)
 //
 // od0b1 (U1): uploads of ANY size the CRM takes, in parts, held by the AGENT (no WebDAV in the way, no 5-minute single request). The page sends the file to this PC in parts; the agent

@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync } from 'node:fs'
 import os, { uptime } from 'node:os'
 import path from 'node:path'
 import { CRM_CLOUD_OFF_MODES, CRM_CLOUD_REASONS, type CrmCloudReasonCode, type CrmCloudSettingsChange, type CrmCloudState, type CrmCloudStatus } from '../../../shared/crm-cloud.ts'
@@ -27,6 +27,7 @@ import {
   type StoredCloudSettings,
 } from './settings.ts'
 import { CloudStartError, type CloudHost, type CloudHostModule, type CloudRecord } from './types.ts'
+import { isSystemName } from './codes.ts'
 
 // F-420 phase 1: the cloud folder's CONTROL, on the agent's main thread. It is what the routes and the agent's start and stop talk to: the setting (OFF by default), the status in plain
 // words, the decisions (start, stop, a registration left behind, the app's hard stops). It never loads anything native itself: the worker thread with Windows' cloud-files calls lives in
@@ -87,8 +88,125 @@ export interface CloudControl {
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).split(String.fromCharCode(10))[0].slice(0, 300)
 
-/** F-420 fixes 3 (N6): the files Windows or Explorer put into a folder by themselves (hidden: the person cannot see them to move them). Nothing else is ever overlooked. */
-export const SYSTEM_NAMES: readonly string[] = ['desktop.ini', 'thumbs.db', '.ds_store']
+export { SYSTEM_NAMES } from './codes.ts'
+
+/** How deep an empty folder chain is looked through (a deeper one counts as something). */
+const CHAIN_DEPTH = 64
+
+/**
+ * F-420 restart fix (Agent 1's find on Shubham's Alter, 5 Dec 2026: off, then on again in the same folder, blocked by an EMPTY chain of folders: "Found in it: "projects"" with no file
+ * anywhere in it): a folder holding NOTHING, all the way down: only folders (plain or the cloud folder's own) and Windows' own hidden files (desktop.ini, Thumbs.db). A link (a symlink or a
+ * junction: never followed), any other file, a name that cannot be looked at, or a tree deeper than CHAIN_DEPTH counts as something.
+ */
+export function emptyChain(dir: string, level = 0): boolean {
+  if (level > CHAIN_DEPTH) return false
+  let list: string[]
+  try {
+    list = readdirSync(dir)
+  } catch {
+    return false
+  }
+  for (const name of list) {
+    const p = path.join(dir, name)
+    let st
+    try {
+      st = lstatSync(p)
+    } catch {
+      return false
+    }
+    if (st.isSymbolicLink()) return false
+    if (st.isDirectory()) {
+      if (!emptyChain(p, level + 1)) return false
+    } else if (!(st.isFile() && isSystemName(name))) return false
+  }
+  return true
+}
+
+/** Removes an empty chain (emptyChain), bottom up: Windows' own hidden files and the folders, nothing else; anything that appeared meanwhile stays (a folder that is not empty is not removed). */
+function removeChain(dir: string, level = 0): boolean {
+  if (level > CHAIN_DEPTH) return false
+  let ok = true
+  let list: string[] = []
+  try {
+    list = readdirSync(dir)
+  } catch {
+    return false
+  }
+  for (const name of list) {
+    const p = path.join(dir, name)
+    try {
+      const st = lstatSync(p)
+      if (st.isSymbolicLink()) ok = false
+      else if (st.isDirectory()) ok = removeChain(p, level + 1) && ok
+      else if (st.isFile() && isSystemName(name)) rmSync(p)
+      else ok = false
+    } catch {
+      ok = false
+    }
+  }
+  if (!ok) return false
+  try {
+    rmdirSync(dir)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * F-420 restart fix: in the folder used LAST (its record gone at turn-off), the empty folder chains at its top (left from before: the folders of files the person kept and later moved
+ * out) hold nothing: they are removed before the start, so they neither block it nor are made again in the CRM (fixes 3 N5's reason). "Removed in CRM" and anything holding a file stay.
+ * How many were removed.
+ */
+export function pruneEmptyChains(folder: string): number {
+  let list: string[] = []
+  try {
+    list = readdirSync(folder)
+  } catch {
+    return 0
+  }
+  let n = 0
+  for (const name of list) {
+    if (name.toLowerCase() === REMOVED_DIR.toLowerCase()) continue
+    const p = path.join(folder, name)
+    try {
+      const st = lstatSync(p)
+      if (!st.isDirectory() || st.isSymbolicLink() || !emptyChain(p)) continue
+    } catch {
+      continue
+    }
+    if (removeChain(p)) n++
+  }
+  return n
+}
+
+/** What is in a folder that is not empty (its files and links, as paths from the folder's top, the first `max`); a tree too deep to look through names itself. */
+function thingsIn(folder: string, rel: string, out: string[], max: number, level = 0): void {
+  if (out.length >= max) return
+  if (level > CHAIN_DEPTH) {
+    out.push(rel)
+    return
+  }
+  let list: string[] = []
+  try {
+    list = readdirSync(path.join(folder, rel))
+  } catch {
+    out.push(rel)
+    return
+  }
+  for (const name of list) {
+    if (out.length >= max) return
+    const r = `${rel}${path.sep}${name}`
+    try {
+      const st = lstatSync(path.join(folder, r))
+      if (st.isSymbolicLink()) out.push(r)
+      else if (st.isDirectory()) thingsIn(folder, r, out, max, level + 1)
+      else if (!(st.isFile() && isSystemName(name))) out.push(r)
+    } catch {
+      out.push(r)
+    }
+  }
+}
 
 /** A folder (not a link) holding only folders, all the way down (a link, a file, or a tree too deep to look through counts as something). */
 function onlyFolders(dir: string, level = 0): boolean {
@@ -111,35 +229,51 @@ function onlyFolders(dir: string, level = 0): boolean {
   return true
 }
 
+/** How many kept things a blocked start names (the words then say how many more). */
+const NAMED_MAX = 4
+
 /**
- * What stops a folder from being used as the cloud folder (the names at its top, for the person's words); none = it may be used.
- *   - The folder this app used last (fixes 2 R1, fixes 3 N5/N6): ONLY "Removed in CRM" (a real folder, never sent up) and the hidden files Windows puts there by itself may be in it. Anything
- *     else (a kept file, or a folder, even an empty one: an empty folder the CRM no longer has would be made again in the CRM) waits for the person.
- *   - Any other folder: only empty folders may be in it (the person's new folder, made ready).
+ * What stops a folder from being used as the cloud folder (for the person's words); none = it may be used.
+ *   - The folder this app used last (fixes 2 R1, fixes 3 N5/N6): ONLY "Removed in CRM" (a real folder, never sent up) and the hidden files Windows puts there by itself may be in it, and
+ *     (restart fix) empty folder chains, which the start removes first (pruneEmptyChains). Anything else (a kept file, a link) waits for the person, and is named as it is: the kept
+ *     FILES, as paths from the folder's top ("projects\Tower A\Plan.pdf"), not the empty folders around them.
+ *   - Any other folder: only empty folders may be in it (the person's new folder, made ready); the names at its top are given.
  */
 export function blockingNames(folder: string, last: boolean, top: readonly string[] = readdirSync(folder)): string[] {
-  return top.filter(name => {
+  const out: string[] = []
+  for (const name of top) {
     const p = path.join(folder, name)
     let st
     try {
       st = lstatSync(p)
     } catch {
-      return true
+      out.push(name)
+      continue
     }
-    if (st.isSymbolicLink()) return true
+    if (st.isSymbolicLink()) {
+      out.push(name)
+      continue
+    }
     if (last) {
-      if (st.isDirectory()) return name.toLowerCase() !== REMOVED_DIR.toLowerCase()
-      return !SYSTEM_NAMES.includes(name.toLowerCase())
+      if (st.isDirectory()) {
+        if (name.toLowerCase() === REMOVED_DIR.toLowerCase() || emptyChain(p)) continue
+        const things: string[] = []
+        thingsIn(folder, name, things, NAMED_MAX)
+        out.push(...(things.length ? things : [name]))
+      } else if (!isSystemName(name)) out.push(name)
+      continue
     }
-    return !(st.isDirectory() && onlyFolders(p))
-  })
+    if (!(st.isDirectory() && onlyFolders(p))) out.push(name)
+  }
+  return out
 }
 
 /** F-420 fixes 3 (N6): what was found, for the person's words: the first few names, each cut short, no control characters. */
 export function foundText(names: readonly string[]): string {
   const clean = (n: string) => {
     const s = [...n].filter(ch => ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) !== 127).join('')
-    return s.length > 60 ? `${s.slice(0, 57)}...` : s
+    // restart fix: a kept file is named by its path: a long one keeps its END (the file's own name)
+    return s.length > 60 ? `...${s.slice(s.length - 57)}` : s
   }
   const shown = names.slice(0, 3).map(n => `"${clean(n)}"`).join(', ')
   return names.length > 3 ? ` Found in it: ${shown} and ${names.length - 3} more.` : ` Found in it: ${shown}.`
@@ -250,9 +384,12 @@ export function createCloudControl(o: CloudControlOptions): CloudControl {
     }
   }
 
+  /** Where a cloud folder may not be (inside the app, the agent's state, a system folder, the home folder itself, "This PC's folder", the in-app drive's letter): the reason, or null. */
+  const folderCheck = (folder: string) => checkFolder(folder, { localSync: localSyncFolder(o.dir, home), home, notInside: [o.root, o.dir, ...systemFolders(env)], driveLetter: inAppDriveLetter(o.dir) })
+
   /** Can the folder be where the setting says? The plain reason, or null. Pure reads of small files and the folder's listing. */
   function blockedBy(folder: string, record: CloudRecord | null, s: StoredCloudSettings = settings()): { text: string; code: CrmCloudReasonCode } | null {
-    const bad = checkFolder(folder, { localSync: localSyncFolder(o.dir, home), home, notInside: [o.root, o.dir, ...systemFolders(env)], driveLetter: inAppDriveLetter(o.dir) })
+    const bad = folderCheck(folder)
     if (bad) return { text: bad.reason, code: bad.code }
     // empty, missing, or the very folder this agent registered before (its placeholders are ours)
     const ours = record !== null && pathKey(record.folder) === pathKey(folder)
@@ -303,6 +440,12 @@ export function createCloudControl(o: CloudControlOptions): CloudControl {
       state = 'blocked'
       reason = { text: `The folder was moved from ${record.folder}: remove the old registration first (one button), then it starts in the new place.`, code: 'folder' }
       return
+    }
+    // F-420 restart fix: the folder used last, its record gone at turn-off: the empty folder chains left in it hold nothing; they go first (they would block for nothing, and be made
+    // again in the CRM). Never in another folder (its empty folders are the person's, made ready), never with a record (the folder's own placeholders).
+    if (!record && s.lastFolder !== null && pathKey(s.lastFolder) === pathKey(folder) && folderCheck(folder) === null) {
+      const n = pruneEmptyChains(folder)
+      if (n) o.log?.info(`cloud folder: ${n} empty folder chain(s) left from before were removed from the folder used last (nothing was in them)`)
     }
     const why = blockedBy(folder, record)
     if (why) {
@@ -456,6 +599,8 @@ export function createCloudControl(o: CloudControlOptions): CloudControl {
       countsAt: h?.countsAt ?? null,
       pending: h?.pending ?? [],
       keeping: h?.keeping ?? [],
+      // F-430 part B: only when something is kept out (absent = none: with nothing ignored the status is byte-identical to what it was before this feature)
+      ...(h?.ignored?.length ? { ignored: h.ignored } : {}),
       icons: h?.icons ?? null,
       turningOff: turning,
       ...(turning && finishingAfter ? { finishingAfter } : {}),

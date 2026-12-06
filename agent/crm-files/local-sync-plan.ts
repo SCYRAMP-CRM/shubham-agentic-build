@@ -215,8 +215,8 @@ export function plan(i: PlanInput): SyncPlan {
   let used = 0
   for (const st of Object.values(i.state.files)) used += st.size
 
-  // The CRM's folders: made here.
-  for (const p of i.placed.values()) if (p.isFolder && !i.local.dirs.has(key(p.rel))) actions.push({ kind: 'mkdir-local', rel: p.rel })
+  // The CRM's folders: made here. F-428 (Agent 14's F1): not one the ignore rules keep out of this PC (.venv, .next, .idea ...): the scan never looks into it, so it would be made again at every pass.
+  for (const p of i.placed.values()) if (p.isFolder && !i.local.dirs.has(key(p.rel)) && !i.ignored(p.rel, true)) actions.push({ kind: 'mkdir-local', rel: p.rel })
 
   // The CRM's files.
   const backs: Extract<SyncAction, { kind: 'download' }>[] = []
@@ -244,6 +244,9 @@ export function plan(i: PlanInput): SyncPlan {
       }
     }
     if (!here) {
+      // F-428 (Agent 14's F1): a CRM file the ignore rules keep out of this PC is not brought here, nor brought back. The scan never looks into a folder like .venv or .next, so a copy brought
+      // there would never be seen: it would be fetched again at every pass, up to 100 files a pass, for ever. (A copy already here goes on as any file: nothing is deleted.)
+      if (i.ignored(p.rel, false)) continue
       if (!comeIn(p)) {
         big.push({ rel: p.rel, size: p.size })
         continue

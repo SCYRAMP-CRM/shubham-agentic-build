@@ -1,9 +1,9 @@
 {
-  "version": "2026.12.05-2118",
-  "commit": "a033f60",
+  "version": "2026.12.06-1306",
+  "commit": "e88a8e2e",
   "dirty": false,
-  "builtAt": "2026-12-05T15:48:58.453Z",
-  "devHash": "2e895809d8d1212a4b79",
+  "builtAt": "2026-12-06T07:36:49.859Z",
+  "devHash": "34de99f8e9009f7ea08f",
   "chatHost": {
     "protocol": 1,
     "version": 1
@@ -15,7 +15,7 @@
       "id": "local-machine",
       "name": "Lead (local machine)"
     },
-    "at": "2026-12-05T15:38:53.249Z"
+    "at": "2026-12-06T07:25:31.600Z"
   },
   "crmFsSha256": "29c80cc8580d598691f6dd347f3986bf43467a8cec33ec2049eb86534c018ba1",
   "source": "shubham-agentic-dev"

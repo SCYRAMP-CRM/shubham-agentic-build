@@ -1,7 +1,7 @@
-import { lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, watch as fsWatch, type FSWatcher } from 'node:fs'
+import { lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, watch as fsWatch, type FSWatcher } from 'node:fs'
 import path from 'node:path'
 import { hex, loadNative, ok, type CfNative } from './cfapi.ts'
-import { ATTR, CB, PIN } from './codes.ts'
+import { ATTR, CB, isSystemName, PIN } from './codes.ts'
 import type { NewItem, RemovableCopy } from './plan.ts'
 import type { FetchAsk, MainMessage, PinChange, PlaceholderInfo, ScanEntry, StartResult, WorkerEvent, WorkerStart } from './protocol.ts'
 import { entryOf, isOurs, registerFolder, syncRootOf, unregisterFolder, type Registered } from './registration.ts'
@@ -58,6 +58,13 @@ const NOT_IN_SYNC_STATE = 0
 const IN_SYNC_STATE = 1
 /** CF_CONVERT_FLAG_MARK_IN_SYNC; CF_UPDATE_FLAG_MARK_IN_SYNC (no _DEHYDRATE: the bytes this PC sent up stay here) */
 const CONVERT_MARK_IN_SYNC = 0x1
+/**
+ * F-430 part B: CF_PIN_STATE_EXCLUDED (Windows shows such an item with both FILE_ATTRIBUTE_PINNED and FILE_ATTRIBUTE_UNPINNED, its shell state "excluded", never "sync pending" and never a
+ * green tick; proved on 5 Dec: C:/saw/cloud-folder-20261205/ignored/evidence-before-3.json), CF_PIN_STATE_UNSPECIFIED, and CF_SET_PIN_FLAG_RECURSE (a folder's files, and those made in it
+ * later, take it too).
+ */
+const PIN_EXCLUDED = 3
+const PIN_UNSPECIFIED = 0
 const UPDATE_MARK_IN_SYNC = 0x2
 /** Any change in the folder reaches the main thread this long after the last one (the host then looks at the folder: a burst of changes is one look). */
 const CHANGED_DEBOUNCE_MS = 500
@@ -182,7 +189,14 @@ export function createProvider(o: WorkerStart & { post(m: WorkerEvent): void; lo
   const lastPin = new Map<string, PinChange['pin']>()
   const pinQueue = new Map<string, PinChange['pin']>()
   let pinTimer: ReturnType<typeof setTimeout> | null = null
-  const pinOf = (a: number): PinChange['pin'] => (a & ATTR.PINNED ? 'pinned' : a & ATTR.UNPINNED ? 'unpinned' : 'none')
+  // F-430 part B: both marks = Windows' "excluded" (what the ignore rules keep out): neither kept nor freed
+  const pinOf = (a: number): PinChange['pin'] => (a & ATTR.PINNED && a & ATTR.UNPINNED ? 'none' : a & ATTR.PINNED ? 'pinned' : a & ATTR.UNPINNED ? 'unpinned' : 'none')
+  /** F-430 part B: the folders kept out by the ignore rules (the host's word at each scan, lower case): nothing in them is looked at, and their changes bring no pass. */
+  let skipped = new Set<string>()
+  const inSkipped = (key: string): boolean => {
+    for (const s of skipped) if (key.startsWith(`${s}\\`)) return true
+    return false
+  }
   // F-420 phase 2: ANY change in the folder (a file made, written, renamed, deleted) tells the main thread, once per burst, so files made or changed here go up within seconds, not at the minute.
   let changed = 0
   let changedTimer: ReturnType<typeof setTimeout> | null = null
@@ -197,6 +211,8 @@ export function createProvider(o: WorkerStart & { post(m: WorkerEvent): void; lo
   function watch(): void {
     if (watcher) return
     watcher = fsWatch(root, { recursive: true }, (_e, name) => {
+      // F-430 part B: inside a folder the ignore rules keep out (node_modules being filled, a build folder): nothing is looked at and no pass is asked for
+      if (name && skipped.size && inSkipped(String(name).toLowerCase())) return
       noteChange()
       if (!name) return
       const rel = String(name)
@@ -449,8 +465,10 @@ export function createProvider(o: WorkerStart & { post(m: WorkerEvent): void; lo
    * (`removable`: it came from the CRM, never sent from here, the CRM still lists it) AND the file is still exactly as recorded (its size and write time) AND Windows says it holds only
    * the CRM's bytes. A file made here (even once sent and made a placeholder), changed here, or not on that list stays.
    */
-  function clear(keepFiles = true, removable: readonly RemovableCopy[] = []): { removed: number; left: string[] } {
+  function clear(keepFiles = true, removable: readonly RemovableCopy[] = [], ownDirs: readonly string[] | null = null): { removed: number; left: string[] } {
     const out = { removed: 0, left: [] as string[] }
+    // F-420 restart fix: the folders the cloud folder made, by the host's own record (null: the one button for a registration left behind, which has none: every empty folder goes, as before)
+    const own = ownDirs ? new Set(ownDirs.map(r => r.toLowerCase())) : null
     const copies = new Map(removable.map(c => [c.rel.toLowerCase(), c]))
     const asRecorded = (p: string, c: RemovableCopy | undefined): boolean => {
       if (!c) return false
@@ -483,10 +501,19 @@ export function createProvider(o: WorkerStart & { post(m: WorkerEvent): void; lo
         }
         if (a & ATTR.DIRECTORY) {
           if (level < 64) walk(c, level + 1)
-          try {
-            rmdirSync(p)
-          } catch {
-            // not empty: something of the person's is in it
+          // F-420 restart fix: a folder the cloud folder made (in the host's record) goes once nothing but Windows' own hidden files is left in it (bottom up: what was inside went
+          // first); a folder of the person's (not in the record) is never removed here, nor one holding any file or link. (Windows' attributes cannot tell: on real Windows the
+          // worker did not see the reparse-point attribute on placeholder folders at turn-off.)
+          if (own === null) {
+            try {
+              rmdirSync(p)
+            } catch {
+              // not empty: something of the person's is in it
+            }
+          } else if (own.has(c.toLowerCase())) {
+            // Windows' own hidden files it held went with it: they are not counted as kept
+            const gone = new Set(pruneOwn(p).map(n => `${c}\\${n}`.toLowerCase()))
+            if (gone.size) out.left = out.left.filter(x => !gone.has(x.toLowerCase()))
           }
           continue
         }
@@ -508,6 +535,35 @@ export function createProvider(o: WorkerStart & { post(m: WorkerEvent): void; lo
     // F-420 fixes (G2): the folder itself is removed (if empty) only AFTER Windows forgot it (dropRoot): removed first, Windows was never asked to forget it
     return out
   }
+  /** F-420 restart fix: a folder of ours (see `clear`) holding nothing but Windows' own hidden files: they go, then the folder. Anything else in it (a file, a link, a folder): it stays. */
+  function pruneOwn(p: string): string[] {
+    let list: string[]
+    try {
+      list = readdirSync(p)
+    } catch {
+      return []
+    }
+    for (const name of list) {
+      try {
+        const st = lstatSync(path.join(p, name))
+        if (st.isSymbolicLink() || !st.isFile() || !isSystemName(name)) return []
+      } catch {
+        return []
+      }
+    }
+    const gone: string[] = []
+    try {
+      for (const name of list) {
+        rmSync(path.join(p, name))
+        gone.push(name)
+      }
+      rmdirSync(p)
+    } catch {
+      // something appeared meanwhile, or it is in use: it stays
+    }
+    return gone
+  }
+
   /** The folder itself, once Windows forgot it, when nothing of the person's is left in it. */
   function dropRoot(): void {
     try {
@@ -528,9 +584,11 @@ export function createProvider(o: WorkerStart & { post(m: WorkerEvent): void; lo
      * Every file and folder in the folder (its path and Windows' attributes, and since phase 2 its size and write time: one Windows call each, GetFileAttributesExW), for the pass, the
      * write side and the counts. A directory listing never brings a file's bytes.
      */
-    scan: (): ScanEntry[] => {
+    scan: (args?: { skip?: string[] } | null): ScanEntry[] => {
       const x = native()
       const out: ScanEntry[] = []
+      // F-430 part B: the folders the ignore rules keep out are listed themselves, never looked into (bounded: a node_modules of 50,000 files costs one entry)
+      if (args?.skip) skipped = new Set(args.skip.map(s => s.toLowerCase()))
       const data = Buffer.alloc(36)
       const walk = (dir: string, rel: string, level: number) => {
         let list: string[] = []
@@ -548,7 +606,7 @@ export function createProvider(o: WorkerStart & { post(m: WorkerEvent): void; lo
           const a = got ? data.readUInt32LE(0) : ATTR.INVALID
           out.push(got ? [r, a, data.readUInt32LE(28) * 2 ** 32 + data.readUInt32LE(32), msOfFiletime(data.readBigUInt64LE(20))] : [r, a, 0, 0])
           // A placeholder folder is a reparse point (node's Dirent does not call it a directory): Windows' own attribute says. A link of the person's (a junction) is never followed.
-          if (a !== ATTR.INVALID && (a & ATTR.DIRECTORY) !== 0 && level < 64 && !isLink(p)) walk(p, r, level + 1)
+          if (a !== ATTR.INVALID && (a & ATTR.DIRECTORY) !== 0 && level < 64 && !isLink(p) && !skipped.has(r.toLowerCase())) walk(p, r, level + 1)
         }
       }
       walk(root, '', 0)
@@ -739,12 +797,49 @@ export function createProvider(o: WorkerStart & { post(m: WorkerEvent): void; lo
       if (r === 0) await redraw(a.rel, a.recurse)
       return r
     },
+    /**
+     * F-430 part B: what the ignore rules keep out (`on`), or no longer keep out. Windows' "excluded" pin state: Explorer then never shows it as waiting to sync (a plain file in the folder
+     * shows "sync pending" for ever: proved 5 Dec) nor with a green tick (that would say it is safe in the CRM). A plain file or folder is first made a placeholder of nobody's (no CRM id, not in
+     * sync; its bytes stay exactly as they are); a folder's files, and the ones made in it later, take the state with it (one call for the whole folder). Back (`on` false): the state is cleared
+     * (in a folder too), so the write side sees it as a new file again. Each on the .async path (a big folder must not hold the downloads up); per item 0, Windows' HRESULT, or { open } (a
+     * program holds it: tried again later).
+     */
+    exclude: async (a: { rels: string[]; on: boolean }): Promise<(number | { open: string })[]> => {
+      const x = native()
+      const out: (number | { open: string })[] = []
+      for (const rel of a.rels) {
+        if (ending) break
+        const attrs = x.f.GetFileAttributesW(full(rel))
+        if (attrs === ATTR.INVALID) {
+          out.push({ open: 'gone' })
+          continue
+        }
+        const dir = (attrs & ATTR.DIRECTORY) !== 0
+        const h: unknown[] = [null]
+        const hr = x.f.CfOpenFileWithOplock(full(rel), 0, h)
+        if (!ok(hr)) {
+          out.push({ open: hex(hr) })
+          continue
+        }
+        try {
+          const win32 = x.f.CfGetWin32HandleFromProtectedHandle(h[0])
+          let r = 0
+          if (a.on && !phInfoOf(win32)) r = x.f.CfConvertToPlaceholder(win32, null, 0, 0, [0], null)
+          if (ok(r)) r = await run(x.f.CfSetPinState, win32, a.on ? PIN_EXCLUDED : PIN_UNSPECIFIED, dir ? PIN_RECURSE : 0, null)
+          out.push(r)
+        } finally {
+          x.f.CfCloseHandle(h[0])
+        }
+        await redraw(rel, dir)
+      }
+      return out
+    },
     /** Brings here the bytes of the file, or of every file in the folder, that are only in the CRM (Windows does not do it for "Always keep": the agent does). */
     hydrate: (a: { rel: string }) => job(eachFile(a.rel, 'hydrate')),
     /** Frees the bytes of the file, or of every file in the folder (Windows' "Free up space" only marks them: the agent frees them). A file changed here is never freed (Windows refuses). */
     dehydrate: (a: { rel: string }) => job(eachFile(a.rel, 'dehydrate')),
     /** Stops serving; with `unregister` Windows forgets the folder and the registry entries go. */
-    stop: async (a: { unregister: boolean; keepFiles?: boolean; removable?: RemovableCopy[] }) => {
+    stop: async (a: { unregister: boolean; keepFiles?: boolean; removable?: RemovableCopy[]; ownDirs?: string[] }) => {
       ending = true
       try {
         await disconnect()
@@ -755,7 +850,7 @@ export function createProvider(o: WorkerStart & { post(m: WorkerEvent): void; lo
         const identity = reg?.identity ?? cloudIdentity({ provider: o.provider, name: o.name, sid: x.sid, tag: o.tag })
         // F-420 fixes (F7): nothing in a folder that is not THIS copy's cloud folder is touched (another copy's, or another provider's)
         mustBeOurs(x, identity)
-        const c = clear(a.keepFiles !== false, a.removable ?? [])
+        const c = clear(a.keepFiles !== false, a.removable ?? [], a.ownDirs ?? null)
         const u = await unregisterFolder(x, identity, o.folder)
         if (u.failed.length) throw new Error(`The folder could not be removed from Windows completely: ${u.failed.join('; ')}`)
         dropRoot()

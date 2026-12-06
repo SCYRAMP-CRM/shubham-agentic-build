@@ -10,12 +10,20 @@ export const CRM_SYNC_DAYS = 7
 
 /** Up = from this PC to the CRM; down = from the CRM to this PC. */
 export type CrmSyncDirection = 'up' | 'down'
+/**
+ * F-429: which way a transfer was made. 'drive' = the CRM drive (the drive, the saves kept for it, "This PC's folder", and what a person sends through the page); 'folder' = the CRM Files folder in File Explorer.
+ * OPTIONAL and additive: a line recorded before this build has none (nothing in an old line tells the two apart safely: it holds a name, a folder, a size, a time and no source), and the page shows it with the drive's.
+ */
+export type CrmSyncVia = 'drive' | 'folder'
+export const CRM_SYNC_VIA: readonly CrmSyncVia[] = ['drive', 'folder']
 export type CrmSyncResult = 'done' | 'failed'
 
 /** A transfer going on now. */
 export interface CrmSyncActive {
   id: string
   direction: CrmSyncDirection
+  /** F-429: where it came from; absent on a line recorded before it existed. */
+  via?: CrmSyncVia
   name: string
   /** The folder it is in (the CRM folder going up, the synced folder going down); '' when not known. */
   folder: string
@@ -31,6 +39,8 @@ export interface CrmSyncActive {
 export interface CrmSyncDone {
   id: string
   direction: CrmSyncDirection
+  /** F-429: where it came from; absent on a line recorded before it existed. */
+  via?: CrmSyncVia
   name: string
   folder: string
   size: number | null
@@ -90,6 +100,8 @@ const count = (x: unknown): number | null => (typeof x === 'number' && Number.is
 const isoOf = (x: unknown): string | null => (typeof x === 'string' && Number.isFinite(Date.parse(x)) ? x : null)
 const directionOf = (x: unknown): CrmSyncDirection | null => (x === 'up' || x === 'down' ? x : null)
 const idOf = (x: unknown): string | null => (typeof x === 'string' && x.length > 0 && x.length <= 64 ? x : null)
+/** The source of a line, or null for anything that is not one of the two (a line from an older agent, or something made up: it is left out, not guessed). */
+export const syncViaOf = (x: unknown): CrmSyncVia | null => (x === 'drive' || x === 'folder' ? x : null)
 
 export function readSyncActive(x: unknown): CrmSyncActive | null {
   if (!isObject(x)) return null
@@ -98,7 +110,8 @@ export function readSyncActive(x: unknown): CrmSyncActive | null {
   const since = isoOf(x.since)
   const name = cleanSyncText(x.name, SYNC_NAME_MAX)
   if (!id || !direction || !since || !name) return null
-  return { id, direction, name, folder: cleanSyncText(x.folder, SYNC_NAME_MAX), size: count(x.size), bytes: count(x.bytes), since }
+  const via = syncViaOf(x.via)
+  return { id, direction, ...(via ? { via } : {}), name, folder: cleanSyncText(x.folder, SYNC_NAME_MAX), size: count(x.size), bytes: count(x.bytes), since }
 }
 
 export function readSyncDone(x: unknown): CrmSyncDone | null {
@@ -110,7 +123,8 @@ export function readSyncDone(x: unknown): CrmSyncDone | null {
   const result = x.result === 'done' || x.result === 'failed' ? x.result : null
   if (!id || !direction || !at || !name || !result) return null
   const reason = result === 'failed' ? cleanSyncText(x.reason, SYNC_REASON_MAX) || 'It did not go through.' : null
-  return { id, direction, name, folder: cleanSyncText(x.folder, SYNC_NAME_MAX), size: count(x.size), result, reason, at }
+  const via = syncViaOf(x.via)
+  return { id, direction, ...(via ? { via } : {}), name, folder: cleanSyncText(x.folder, SYNC_NAME_MAX), size: count(x.size), result, reason, at }
 }
 
 /** What the route answered (or what the agent's file holds), tolerantly: a line that is not understood is left out; something that is not an object is null. */
@@ -126,6 +140,14 @@ export function readSyncView(x: unknown): CrmSyncView | null {
 }
 
 // ---- the page's words ------------------------------------------------------------------------------------------------------------------
+
+/** F-429: a line's source as the page reads it: the one it has, or the drive's for a line recorded before there was one (nothing in it says otherwise). */
+export const syncViaWhere = (e: { via?: CrmSyncVia }): CrmSyncVia => e.via ?? 'drive'
+
+/** F-429: the log as ONE of the two places sees it: only the transfers of that source (a line with none is the drive's). Everything else in the view (the bounds) is as it was. */
+export function syncViewVia(view: CrmSyncView, via: CrmSyncVia): CrmSyncView {
+  return { ...view, active: view.active.filter(a => syncViaWhere(a) === via), history: view.history.filter(h => syncViaWhere(h) === via) }
+}
 
 export type CrmSyncFilter = 'all' | 'up' | 'down' | 'failed'
 export const CRM_SYNC_FILTERS: readonly { id: CrmSyncFilter; label: string }[] = [
@@ -165,7 +187,7 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
  * `known` is false when the agent could not say what is syncing (an older agent, or it did not answer): then "Nothing is syncing" is never said (it would be a guess); the cards below say the rest.
  * `calm` is true only when there is nothing going on and nothing that needs a look.
  */
-export function syncHeadline(n: { active: number; waiting: number; problems: number; known?: boolean; own?: boolean; failed?: number }): { line: string; calm: boolean } {
+export function syncHeadline(n: { active: number; waiting: number; problems: number; known?: boolean; own?: boolean; failed?: number; folder?: boolean }): { line: string; calm: boolean } {
   if (n.active > 0) return { line: `${plural(n.active, 'file', 'files')} syncing now`, calm: false }
   if (n.known === false) return { line: 'What is syncing is not known right now.', calm: false }
   if (n.problems > 0) return { line: `Nothing is syncing. ${plural(n.problems, 'file needs', 'files need')} a look.`, calm: false }
@@ -174,6 +196,8 @@ export function syncHeadline(n: { active: number; waiting: number; problems: num
   // "up to date" over it (N4, Agent 14, 5 Dec) and says how many, so they look.
   if (n.own === true && (n.failed ?? 0) > 0) return { line: `Nothing is syncing. ${plural(n.failed ?? 0, 'file you sent did not go up', 'files you sent did not go up')}: see History.`, calm: false }
   if (n.own === true) return { line: 'Nothing is syncing. Everything you sent through this page is up to date.', calm: true }
+  // F-429: Sync > CRM Files has its own list (the lines the folder recorded): it speaks for the folder, not for the PC.
+  if (n.folder === true) return { line: 'Nothing is syncing in the CRM Files folder right now.', calm: true }
   return { line: 'Nothing is syncing. Everything on this PC is up to date.', calm: true }
 }
 

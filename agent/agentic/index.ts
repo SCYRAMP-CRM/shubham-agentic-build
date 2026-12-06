@@ -6621,7 +6621,9 @@ export function createAgentic(o: AgenticOptions): Agentic {
     if (!access.isAdmin(callerOf(r))) throw authError(403, 'The agents list is for the owners of this app.', 'admin-only')
   }
   /**
-   * F-359: GET /beats -> { engineOn, unreadable, beats: { "<floorId>|<agentId>": ChatBeatView } }. A signed-in person (humanOnly: a chat's key and a machine token are refused) who is the FIRST owner by id (firstOwnerOnly: a second owner too).
+   * F-359: GET /beats -> { engineOn, unreadable, beats: { "<floorId>|<agentId>": ChatBeatView }, chats, nextLookAt? }. F-432 follow-up (the Lead's yes): `nextLookAt` (ms) is when the app's OWN heartbeat looks at its chats next, which is when a due goals beat is given
+   * (goalBeats runs inside the heartbeat's beat()); it is there only while that timer really runs (the heartbeat is on, this is not a member PC, the timer is not switched off) and has a time, else the field is left out and an older page ignores it. A time, nothing else.
+   * A signed-in person (humanOnly: a chat's key and a machine token are refused) who is the FIRST owner by id (firstOwnerOnly: a second owner too).
    */
   function beatsRead(r: MountRequest) {
     humanOnly(r)
@@ -6629,7 +6631,9 @@ export function createAgentic(o: AgenticOptions): Agentic {
     // For every agent of every floor: what it is made of and why it cannot have a heartbeat (null: it may): the page draws the section from THIS, not from its own reading of the chat's execution profile.
     const chats: Record<string, ChatBeatEligibility> = {}
     for (const f of floors.list()) for (const a of f.agents) chats[beatKey(f.id, a.id)] = { kind: beatKindOf(a), refusal: beatRefusal(f, a) }
-    return { engineOn: heartbeat.state().enabled, unreadable: chatBeats.unreadable(), beats: goalBeats.views(), chats }
+    const app = heartbeat.state()
+    const nextLookAt = heartbeatOn && mode() !== 'member' && app.enabled && typeof app.nextAt === 'number' && Number.isFinite(app.nextAt) ? app.nextAt : null
+    return { engineOn: app.enabled, unreadable: chatBeats.unreadable(), beats: goalBeats.views(), chats, ...(nextLookAt !== null ? { nextLookAt } : {}) }
   }
   /**
    * F-359: PUT /floors/<floor>/agents/<agent>/beat { enabled?, intervalMin?, dailyCap?, paused? } -> { beat }. A signed-in person (humanOnly), the FIRST owner by id (firstOwnerOnly), a floor and an agent that are well formed ids and exist

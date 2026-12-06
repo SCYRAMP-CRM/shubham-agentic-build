@@ -17,12 +17,14 @@ import { fileURLToPath } from 'node:url'
 // exact PID), never by name. It ends BY ITSELF when its stdin closes (the agent ending, even hard, closes it: no helper is left behind). A call that takes longer than CALL_MS ends it and is
 // failed; it is started again at the next change, at most RESTARTS_MAX times in RESTART_WINDOW_MS (then it rests for that long and the status says why).
 
-export type IconState = 'waiting' | 'failed'
+export type IconState = 'waiting' | 'failed' | 'ignored'
 
 /** The texts Windows shows with the icon (its tooltip / Status words). No file name or reason in them. */
 export const ICON_TEXTS: Record<IconState, string> = {
   waiting: 'Waiting to go to the CRM',
   failed: 'Not sent to the CRM: see the CRM files page',
+  // F-430 part B: what the ignore rules keep out (a grey disc with a white bar; never a green tick)
+  ignored: 'Ignored: not sent to the CRM',
 }
 
 export const CALL_MS = 30_000
@@ -36,7 +38,7 @@ const PROPERTY_ID = 1
 /** The icon files shipped with the app (agent/crm-files/cloud-folder/icons): a real path on this PC's disk, as Windows needs ("<file>,0"). */
 export function iconFiles(): Record<IconState, string> {
   const at = (n: string) => fileURLToPath(new URL(`./icons/${n}.ico`, import.meta.url))
-  return { waiting: at('waiting'), failed: at('failed') }
+  return { waiting: at('waiting'), failed: at('failed'), ignored: at('ignored') }
 }
 
 /** Windows reads an icon resource as "<path>,<index>": a path with a comma in it cannot be one (then no custom icon is shown; the status still says it all). */
@@ -50,6 +52,7 @@ export const HELPER_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   'Add-Type -AssemblyName System.Runtime.WindowsRuntime',
   '$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]',
+  '$null = [Windows.Storage.StorageFolder, Windows.Storage, ContentType = WindowsRuntime]',
   '$null = [Windows.Storage.Provider.StorageProviderItemProperties, Windows.Storage.Provider, ContentType = WindowsRuntime]',
   '$null = [Windows.Storage.Provider.StorageProviderItemProperty, Windows.Storage.Provider, ContentType = WindowsRuntime]',
   '$ext = [System.WindowsRuntimeSystemExtensions].GetMethods()',
@@ -66,7 +69,9 @@ export const HELPER_SCRIPT = [
   '  try {',
   '    $m = ConvertFrom-Json $line',
   '    $seq = [int]$m.seq',
-  '    $f = Wait-Op ([Windows.Storage.StorageFile]::GetFileFromPathAsync([string]$m.path)) ([Windows.Storage.StorageFile])',
+  // F-430 part B: a folder (one the ignore rules keep out) is a StorageFolder: StorageFile refuses it (0x80070057, seen live 5 Dec)
+  '    if ([System.IO.Directory]::Exists([string]$m.path)) { $f = Wait-Op ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync([string]$m.path)) ([Windows.Storage.StorageFolder]) }',
+  '    else { $f = Wait-Op ([Windows.Storage.StorageFile]::GetFileFromPathAsync([string]$m.path)) ([Windows.Storage.StorageFile]) }',
   "    $list = New-Object 'System.Collections.Generic.List[Windows.Storage.Provider.StorageProviderItemProperty]'",
   "    if ($m.op -eq 'set') {",
   '      $p = New-Object Windows.Storage.Provider.StorageProviderItemProperty',
