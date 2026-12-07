@@ -25,9 +25,19 @@
 //                           (RFC 6455 4.1, measured), so those reconnects are spaced by priority: the
 //                           chat on screen (0), the floors (1), the rest (2), 40 ms apart
 //   a quicker heartbeat     a ping after 10 s of silence, 5 s to answer (the way before: 20 s and 8 s)
+//
+// F-454 (Shubham, 7 Dec 2026: "Connecting again and again is getting very annoying for everyone"): a SLOW hub is not a DEAD link. The hub's agent
+// stalls for 2 to 9 s now and then (its main thread is busy, the guard counted 80 to 89 a stall an hour that evening), and every page that pinged
+// during a stall found "no answer within 5 s", closed a perfectly good socket and reconnected, all of them at once, each reconnect asking the hub
+// for everything again: the cause fed itself. A beat's ping that goes unanswered is now asked again, the same reply time, `asks` times in all
+// (the quick way 3 x 5 s, the way before 2 x 8 s) before the link counts as dead; any message at all, a late pong included, ends the question.
+// A link that is really dead is still found within 25 s (the quick way) or 36 s, and the check on the way back to the page keeps asking once.
 
 /** WebSocket.OPEN. */
 export const OPEN = 1
+
+/** How many times a ping may be asked: a whole number from 1 to 10 (NaN, 0 and negatives are one; infinity is ten: a link is never waited on for ever). */
+const clampAsks = (n: number): number => (Number.isNaN(n) ? 1 : Math.min(10, Math.max(1, Math.floor(n))))
 
 export interface WebSocketLike {
   readyState: number
@@ -82,7 +92,7 @@ export interface LiveOptions {
   /** False: this ending is final (a chat that ended), the channel stays closed. Default: always try again. */
   retry?: (drop: Drop) => boolean
   /** Pings. false: none at all, neither now and then nor when the page is back (a socket the agent doesn't answer on). */
-  heartbeat?: false | { everyMs?: number; replyMs?: number; resumeReplyMs?: number }
+  heartbeat?: false | { everyMs?: number; replyMs?: number; resumeReplyMs?: number; asks?: number }
   backoffMs?: readonly number[]
   connectTimeoutMs?: number
   /** Order ob8ca: who reconnects first when they all do at once (the quick way): 0 the chat on screen, 1 the floors, 2 the rest (the default). */
@@ -97,6 +107,8 @@ export interface WakeInfo {
   frozen?: boolean
   /** Another channel to the same server has just found its link dead: this one is checked quickly too. */
   suspect?: boolean
+  /** F-454: only a click back into a window that was in front all along (not a return from hidden, frozen, the back/forward cache or no network): with a sign of life a moment ago, nothing is asked. */
+  focusOnly?: boolean
 }
 
 export interface Live {
@@ -115,9 +127,10 @@ export interface Live {
 // connection costs nothing. (A page that knows better, the guard's /guard/status saying the app is up, asks to
 // reconnect at once: src/lib/live/guard.ts.)
 export const BACKOFF_MS: readonly number[] = [250, 500, 1000, 2000, 3000, 5000]
-export const HEARTBEAT = { everyMs: 20_000, replyMs: 8000, resumeReplyMs: 3500 }
-/** Order ob8ca, the quick way: a link that died without a sound is found within 15 s while the page is in front (the way before: up to 28 s). */
-export const QUICK_HEARTBEAT = { everyMs: 10_000, replyMs: 5000, resumeReplyMs: 3500 }
+/** `asks`: how many times a beat's ping is asked, `replyMs` apart, before the link counts as dead (F-454: a stalled hub is slow, not dead). */
+export const HEARTBEAT = { everyMs: 20_000, replyMs: 8000, resumeReplyMs: 3500, asks: 2 }
+/** Order ob8ca, the quick way: a link that died without a sound is found within 25 s while the page is in front (F-454; it was 15 s, and a hub that stalled for 5 s counted as dead). */
+export const QUICK_HEARTBEAT = { everyMs: 10_000, replyMs: 5000, resumeReplyMs: 3500, asks: 3 }
 /** The quick way: hidden this long, the old socket gets QUICK_CHECK_MS to answer (a phone's is as good as dead by then; a computer's answers at once). */
 export const STALE_AFTER_MS = 30_000
 export const QUICK_CHECK_MS = 1200
@@ -158,6 +171,8 @@ export function openLive(o: LiveOptions, d: LiveDeps): Live {
   let lastRx = 0
   let startedAt = 0
   let probeDeadline: number | null = null
+  /** F-454: how many more times the pending probe's ping is asked before the link counts as dead (1 = this reply time is the last). */
+  let probeAsks = 1
   let retryTimer: unknown = null
   let connectTimer: unknown = null
   let beatTimer: unknown = null
@@ -237,13 +252,19 @@ export function openLive(o: LiveOptions, d: LiveDeps): Live {
     }
   }
 
-  /** Waits at most `within` ms for any message; none, and the link is dead. */
-  const ping = (within: number) => {
+  /** Waits at most `within` ms for any message, asked `asks` times (the same ping again, `within` ms apart); none at all, and the link is dead. */
+  const ping = (within: number, asks = 1) => {
     const a = cur
     if (!a?.opened) return
     const deadline = d.now() + within
-    if (probeDeadline !== null && probeDeadline <= deadline) return
+    // F-454: a probe whose deadline has already PASSED (its timer has not run yet: the page was frozen) is no probe in progress: this ping is not absorbed behind it.
+    if (probeDeadline !== null && probeDeadline > d.now() && probeDeadline <= deadline) {
+      // A question under way absorbs this one, but never with more patience than this one asked for (the check on the way back stays one question).
+      probeAsks = Math.min(probeAsks, clampAsks(asks))
+      return
+    }
     probeDeadline = deadline
+    probeAsks = clampAsks(asks)
     sendPing(a)
     stopTimer(probeTimer)
     probeTimer = d.setTimeout(() => check(a, within), within)
@@ -254,6 +275,15 @@ export function openLive(o: LiveOptions, d: LiveDeps): Live {
     if (d.now() - probeDeadline > LATE_MS) {
       // This timer ran late: the page was frozen or throttled, and the answer may be queued
       // right behind us. Ask again and give it its time.
+      probeDeadline = d.now() + within
+      sendPing(a)
+      probeTimer = d.setTimeout(() => check(a, within), within)
+      return
+    }
+    // F-454: one reply time with no sign of life is a hub that is busy, not a link that is dead (its agent stalls for seconds now and then): ask again, the same time,
+    // until the asks are used. A message of any kind (the late pong too) ends the probe in onmessage and nothing here runs again.
+    if (probeAsks > 1) {
+      probeAsks--
       probeDeadline = d.now() + within
       sendPing(a)
       probeTimer = d.setTimeout(() => check(a, within), within)
@@ -275,7 +305,7 @@ export function openLive(o: LiveOptions, d: LiveDeps): Live {
     beatTimer = null
     const beat = beatNow()
     if (!beat || !cur?.opened) return
-    if (d.visible() && probeDeadline === null && d.now() - lastRx >= beat.everyMs) ping(beat.replyMs)
+    if (d.visible() && probeDeadline === null && d.now() - lastRx >= beat.everyMs) ping(beat.replyMs, beat.asks ?? 1)
     scheduleBeat()
   }
 
@@ -361,6 +391,8 @@ export function openLive(o: LiveOptions, d: LiveDeps): Live {
     if (quick() && info.frozen) return abandon(a, 4004, 'stale', 'stale')
     const beat = beatNow()
     if (!beat) return
+    // F-454: a click back into a window that was in front all along, with a sign of life within a beat: the link is not in doubt (an alt-tab during a hub stall used to close every good socket).
+    if (info.focusOnly && !info.suspect && !info.frozen && d.now() - lastRx < beat.everyMs) return
     ping(quick() && (info.suspect || (info.hiddenMs ?? 0) >= STALE_AFTER_MS) ? Math.min(QUICK_CHECK_MS, beat.resumeReplyMs) : beat.resumeReplyMs)
   }
 
