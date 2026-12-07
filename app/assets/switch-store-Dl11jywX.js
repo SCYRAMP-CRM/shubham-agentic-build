@@ -1,0 +1,1 @@
+import{i as e}from"./rolldown-runtime-COiEfhsA.js";import{t}from"./react-B8SKf8RM.js";var n=e(t(),1),r=null,i=new Set,a=()=>i.forEach(e=>e()),o=()=>(0,n.useSyncExternalStore)(e=>(i.add(e),()=>void i.delete(e)),()=>r,()=>null);function s(e,t,n){r=n?{floorId:e,agentId:t,section:n}:{floorId:e,agentId:t},a()}function c(){r&&(r=null,a())}export{s as n,o as r,c as t};

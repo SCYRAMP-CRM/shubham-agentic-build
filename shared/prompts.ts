@@ -7,9 +7,10 @@ import { INVISIBLE } from './invisible.ts'
 // own capture at the human send routes (agent/agentic/index.ts capturePrompt): NO tool, key or route an agent can reach makes, edits or deletes a prompt's text, author or time. What an agent may write is a STATUS line on the prompt of its own
 // chat (prompt_status), and nothing else. Pure, so a test pins every rule and a mutant can break each one.
 //
-// THE ONE FIELD: which of the two lists a row is in is `list` ('todo' | 'done'), stored on the row and read from nowhere else. It changes in exactly four ways: a prompt is captured into 'todo'; an AGENT writes the state Done (todo -> done);
-// a PERSON marks it done (todo -> done) or reopens it (done -> todo); an import puts old prompts into 'done'. The app's own chat-level chips (Chat working, Chat idle again, At a question, Stopped, Not delivered) NEVER touch `list`:
-// a chat going idle does not mean his prompt is finished. An agent can never move a row out of 'done'; it can only add a newer status line.
+// WHAT A ROW IS (the rework of 7 Dec 2026, his words: "whenever I type something into any of the floors, it has automatically gone into or it should automatically go into Executed because it has been executed"): EVERY prompt a person sent is Executed,
+// at once, in time order. There is no "to execute" state of a sent prompt any more (what he lines up to run LATER is his own queue, shared/prompt-queue.ts, a separate list the app never fills by itself). Under every row stays the thread:
+// the chip (the chat's own state, or what its agent said last) and the agent's status lines. The stored field `list` is LEGACY: it is read (a file written by an older build still parses, and an older build still reads what this one writes: new rows
+// carry 'done'), nothing decides anything by it, and no row is rewritten to change it. Whether a prompt is still being worked on is derived from the chip alone (isOpen).
 
 export const PROMPTS_VERSION = 1
 /** The most characters of one prompt kept (UTF-16 units). A longer one is cut and marked `cut`. */
@@ -35,6 +36,7 @@ export const PROMPT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 export const MESSAGE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 export const IMPORT_KEY_RE = /^[A-Za-z0-9._:-]{8,120}$/
 
+/** LEGACY stored field: every row is Executed now (see the top of this file); older files hold 'todo' on rows an older build left open. */
 export type PromptList = 'todo' | 'done'
 export type PromptVia = 'chat-box' | 'send-as-me' | 'direct' | 'assistant' | 'imported'
 export const PROMPT_VIAS: readonly PromptVia[] = ['chat-box', 'send-as-me', 'direct', 'assistant', 'imported']
@@ -48,6 +50,14 @@ export type AppState = (typeof APP_STATES)[number]
 export type AgentState = (typeof AGENT_STATES)[number]
 export type PromptState = AppState | AgentState | (typeof HUMAN_STATES)[number] | typeof UNKNOWN_STATE
 export const ALL_STATES: readonly PromptState[] = [...APP_STATES, ...AGENT_STATES, ...HUMAN_STATES, UNKNOWN_STATE]
+/**
+ * A chip that says the prompt's own turn is OVER (nothing is working on it or waiting for it): its agent said Done, a person marked it done (an older build), it was imported (nothing is known), its chat went idle again, its chat was stopped,
+ * or it never reached its chat. Any other chip is a prompt still being worked on or waiting: sending, sent, chat working, a chat that is asking, and the agent's own Working, Blocked and Needs you. With Mark done gone, this is what "open" has to mean:
+ * a chat that went idle did answer (or was ended), and an agent's Done with no number must not land on a prompt that was answered days ago.
+ */
+const FINISHED: readonly PromptState[] = ['done', 'marked-done', UNKNOWN_STATE, 'chat-idle', 'stopped', 'not-delivered', 'not-confirmed']
+/** Derived from the chip ALONE (never from the legacy `list`): still being worked on, or waiting. The size rule keeps these rows longest, and an agent's status line without a number lands on the oldest of them. */
+export const isOpen = (p: { state: PromptState }): boolean => !FINISHED.includes(p.state)
 export const isAgentState = (v: unknown): v is AgentState => typeof v === 'string' && (AGENT_STATES as readonly string[]).includes(v)
 
 /** The words on the chips: the app's are chat-level and say so. */
@@ -261,7 +271,7 @@ const countAll = (file: PromptsFile) => Object.values(file.floors).reduce((n, f)
 
 /** The index of the row to drop from a list (oldest first): the oldest FINISHED one, else the oldest. */
 const dropAt = (items: readonly Prompt[]): number => {
-  const done = items.findIndex(p => p.list === 'done')
+  const done = items.findIndex(p => !isOpen(p))
   return done >= 0 ? done : 0
 }
 
@@ -293,8 +303,8 @@ export function fit(file: PromptsFile, floorId: string): PromptsFile {
 }
 
 /**
- * The file made to fit MAX_PROMPTS_FILE_BYTES by the GENTLEST means, for a writer that only changed one row (a delivery receipt, a status line, a mark, a chip): while it is over, the OLDEST finished row (Executed) of any floor goes, just enough
- * and no more; a row in To execute never does, and neither does a row in `keep` (the row that was just touched). The same object when it already fits; null when it is still over with no finished row left to drop (the writer then refuses).
+ * The file made to fit MAX_PROMPTS_FILE_BYTES by the GENTLEST means, for a writer that only changed one row (a delivery receipt, a status line, a chip): while it is over, the OLDEST finished row (its agent said Done, or it was imported or marked done by an older build) of any floor goes, just enough
+ * and no more; a prompt still open (isOpen: its chat or agent has not finished it) never does, and neither does a row in `keep` (the row that was just touched). The same object when it already fits; null when it is still over with no finished row left to drop (the writer then refuses).
  * Rows go by their time, then their floor, then their place in the floor. The real serialized size decides.
  */
 export function shrinkToCap(file: PromptsFile, keep: ReadonlySet<string> = new Set()): { file: PromptsFile; dropped: number } | null {
@@ -305,7 +315,7 @@ export function shrinkToCap(file: PromptsFile, keep: ReadonlySet<string> = new S
   for (const [floorId, f] of Object.entries(file.floors)) {
     left.set(floorId, f.items.length)
     f.items.forEach((p, at) => {
-      if (p.list === 'done' && !keep.has(p.id)) rows.push({ floorId, id: p.id, time: Date.parse(p.at), at, bytes: utf8Bytes(JSON.stringify(p)) })
+      if (!isOpen(p) && !keep.has(p.id)) rows.push({ floorId, id: p.id, time: Date.parse(p.at), at, bytes: utf8Bytes(JSON.stringify(p)) })
     })
   }
   rows.sort((a, b) => a.time - b.time || (a.floorId < b.floorId ? -1 : a.floorId > b.floorId ? 1 : 0) || a.at - b.at)
@@ -342,7 +352,7 @@ function dropOldest(file: PromptsFile): { file: PromptsFile; row: Prompt } | nul
     const i = dropAt(f.items)
     const p = f.items[i]
     if (!p) continue
-    const done = p.list === 'done'
+    const done = !isOpen(p)
     const time = Date.parse(p.at)
     if (!pick || (done && !pick.done) || (done === pick.done && time < pick.time)) pick = { floorId, at: i, time, done }
   }
@@ -369,7 +379,7 @@ export interface CaptureInput {
 export type CaptureResult = { file: PromptsFile; prompt: Prompt; existed: boolean } | { refused: 'bad' }
 
 /**
- * A prompt captured at a human send: it goes into 'todo' at once, with the chip "Sending". The same page send (its messageId) seen again is the SAME prompt (nothing new is made). Never refused for room: the oldest finished rows go first.
+ * A prompt captured at a human send: it is EXECUTED at once (his words, 7 Dec 2026: "whenever I type something ... it should automatically go into Executed"), with the chip "Sending". The same page send (its messageId) seen again is the SAME prompt (nothing new is made). Never refused for room: the oldest finished rows go first.
  * `id` and `now` are the caller's, so a test can fix them.
  */
 export function capture(file: PromptsFile, input: CaptureInput, now: string, id: string): CaptureResult {
@@ -388,9 +398,18 @@ export function capture(file: PromptsFile, input: CaptureInput, now: string, id:
   const n = fl.last + 1
   const prompt: Prompt = {
     id, n, at: now, author, chat: { agentId: input.agentId, agentName }, via: input.via, messageId: input.messageId, importKey: null,
-    text: t.text, cut: t.cut, list: 'todo', state: 'sending', updates: [stamp({ at: now, by: 'app', state: 'sending' })],
+    text: t.text, cut: t.cut, list: 'done', state: 'sending', updates: [stamp({ at: now, by: 'app', state: 'sending' })],
   }
   return { file: fit(withItems(file, input.floorId, n, [...fl.items, prompt]), input.floorId), prompt, existed: false }
+}
+
+/**
+ * Did a send with this message id, by this person, to this chat, REACH the chat? True only for a row whose delivery is no longer "sending", "not delivered" or "not confirmed" (the chat took it: sent, and whatever the chat or its agent made of
+ * it since). The queue asks it before it sends a row again, so a send that worked while the queue write after it failed is never sent twice.
+ */
+export function messageReached(file: PromptsFile, floorId: string, agentId: string, personId: string, messageId: string): boolean {
+  const p = file.floors[floorId]?.items.find(x => x.messageId !== null && x.messageId.toLowerCase() === messageId.toLowerCase() && x.chat.agentId === agentId && x.author.id === personId)
+  return !!p && p.state !== 'sending' && p.state !== 'not-delivered' && p.state !== 'not-confirmed'
 }
 
 /**
@@ -412,7 +431,7 @@ export type ChatEvent = 'running' | 'question' | 'idle' | 'ended'
 const MOVABLE: readonly PromptState[] = ['sent', 'chat-working', 'at-question', 'stopped']
 
 /**
- * What the chat of a floor's agent is seen doing, as chips on ITS prompts that are in 'todo' and still in an app state. NEVER the list: a chat going idle does not mean a prompt is finished. running: sent / asking -> working; question:
+ * What the chat of a floor's agent is seen doing, as chips on ITS prompts that are still in an app state. A chat going idle does not mean a prompt is finished (only its agent's Done does). running: sent / asking -> working; question:
  * sent / working -> asking; idle: working / asking -> idle, and "sent" only when the prompt has been out longer than SETTLE_MS (a chat idle before the send has not started yet); ended: -> stopped; and a chat that is
  * working again after it stopped (resumed) -> working.
  */
@@ -422,7 +441,7 @@ export function chatMoved(file: PromptsFile, floorId: string, agentId: string, e
   const t = Date.parse(now)
   let changed = false
   const items = fl.items.map(p => {
-    if (p.chat.agentId !== agentId || p.list !== 'todo' || !MOVABLE.includes(p.state)) return p
+    if (p.chat.agentId !== agentId || !MOVABLE.includes(p.state)) return p
     let to: PromptState | null = null
     if (event === 'running') to = p.state === 'sent' || p.state === 'at-question' || p.state === 'stopped' ? 'chat-working' : null
     else if (event === 'question') to = p.state === 'sent' || p.state === 'chat-working' ? 'at-question' : null
@@ -441,9 +460,9 @@ export type StatusRefusal = 'bad-state' | 'bad-line' | 'none' | 'not-yours'
 export type StatusResult = { file: PromptsFile; prompt: Prompt; kind: 'set' | 'line-only' } | { refused: StatusRefusal }
 
 /**
- * An agent's status line on a prompt of ITS OWN chat: the state (working, done, blocked, needs-you) and one cleaned line. The prompt is the one named by its number (`n`), else the chat's OLDEST open prompt, else its newest
- * prompt at all (a late line). Only a prompt of this agent's chat: another chat's number is refused. On a prompt in 'done' (an agent's, or a person's mark) it ONLY adds the line: the chip and the list stay, so an agent can never move a row
- * out of Executed. Done on an open prompt moves it to 'done'; working, blocked and needs-you leave it in 'todo'. The text, author and time of a prompt are not reachable from here at all.
+ * An agent's status line on a prompt of ITS OWN chat: the state (working, done, blocked, needs-you) and one cleaned line. The prompt is the one named by its number (`n`), else the chat's OLDEST open prompt (isOpen: no Done yet), else its newest
+ * prompt at all (a late line). Only a prompt of this agent's chat: another chat's number is refused. On a prompt whose turn is over (isOpen false: its agent said Done, its chat went idle or was stopped, an older build's mark) it ONLY adds the line: the chip stays. On an open prompt the chip
+ * becomes the agent's state. The text, author and time of a prompt are not reachable from here at all, and no state moves a row anywhere: every sent prompt is Executed.
  */
 export function agentStatus(file: PromptsFile, floorId: string, agentId: string, state: unknown, rawLine: unknown, n: unknown, now: string): StatusResult {
   if (!isAgentState(state)) return { refused: 'bad-state' }
@@ -459,21 +478,22 @@ export function agentStatus(file: PromptsFile, floorId: string, agentId: string,
     if (fl.items[at]!.chat.agentId !== agentId) return { refused: 'not-yours' }
   } else {
     // no number: the OLDEST open prompt of this chat (the Lead's ruling of 7 Dec: the harmful mistake is hiding an unfinished prompt, and a chat works through what it was sent in order); with none open, its newest prompt (a late line)
-    for (let i = 0; i < fl.items.length && at < 0; i++) if (fl.items[i]!.chat.agentId === agentId && fl.items[i]!.list === 'todo') at = i
+    for (let i = 0; i < fl.items.length && at < 0; i++) if (fl.items[i]!.chat.agentId === agentId && isOpen(fl.items[i]!)) at = i
     for (let i = fl.items.length - 1; i >= 0 && at < 0; i--) if (fl.items[i]!.chat.agentId === agentId) at = i
     if (at < 0) return { refused: 'none' }
   }
   const p = fl.items[at]!
   const u = stamp({ at: now, by: 'agent', state, line })
-  const next = p.list === 'done' ? withUpdate(p, u, {}) : withUpdate(p, u, { state, list: state === 'done' ? 'done' : 'todo' })
-  return { file: withItems(file, floorId, fl.last, fl.items.map((x, i) => (i === at ? next : x))), prompt: next, kind: p.list === 'done' ? 'line-only' : 'set' }
+  const finished = !isOpen(p)
+  const next = finished ? withUpdate(p, u, {}) : withUpdate(p, u, { state })
+  return { file: withItems(file, floorId, fl.last, fl.items.map((x, i) => (i === at ? next : x))), prompt: next, kind: finished ? 'line-only' : 'set' }
 }
 
 /** The number a status line WITHOUT a number would land on for this chat (the oldest open prompt, else its newest), or null: read only, for the rate gate's key. */
 export function statusTarget(file: PromptsFile, floorId: string, agentId: string): number | null {
   const fl = file.floors[floorId]
   if (!fl) return null
-  const open = fl.items.find(p => p.chat.agentId === agentId && p.list === 'todo')
+  const open = fl.items.find(p => p.chat.agentId === agentId && isOpen(p))
   if (open) return open.n
   for (let i = fl.items.length - 1; i >= 0; i--) if (fl.items[i]!.chat.agentId === agentId) return fl.items[i]!.n
   return null
@@ -510,31 +530,7 @@ export function createStatusGate(o: { now?: () => number; minGapMs?: number; hou
   }
 }
 
-// ---- what a person does (the human-only door) ----
-
-export type HumanResult = { file: PromptsFile; prompt: Prompt; same: boolean } | { refused: 'missing' }
-
-/** A person marks a prompt done: todo -> done, with the chip "Done (marked by you)". Already done is no change. */
-export function humanDone(file: PromptsFile, floorId: string, promptId: string, now: string): HumanResult {
-  const fl = file.floors[floorId]
-  const at = fl ? fl.items.findIndex(p => p.id === promptId) : -1
-  if (!fl || at < 0 || !isoOk(now)) return { refused: 'missing' }
-  const p = fl.items[at]!
-  if (p.list === 'done') return { file, prompt: p, same: true }
-  const next = withUpdate(p, stamp({ at: now, by: 'you', state: 'marked-done' }), { state: 'marked-done', list: 'done' })
-  return { file: withItems(file, floorId, fl.last, fl.items.map((x, i) => (i === at ? next : x))), prompt: next, same: false }
-}
-
-/** A person reopens a prompt: done -> todo, with the chip "Reopened". An open prompt is no change. */
-export function humanReopen(file: PromptsFile, floorId: string, promptId: string, now: string): HumanResult {
-  const fl = file.floors[floorId]
-  const at = fl ? fl.items.findIndex(p => p.id === promptId) : -1
-  if (!fl || at < 0 || !isoOk(now)) return { refused: 'missing' }
-  const p = fl.items[at]!
-  if (p.list === 'todo') return { file, prompt: p, same: true }
-  const next = withUpdate(p, stamp({ at: now, by: 'you', state: 'reopened' }), { state: 'reopened', list: 'todo' })
-  return { file: withItems(file, floorId, fl.last, fl.items.map((x, i) => (i === at ? next : x))), prompt: next, same: false }
-}
+// ---- what a person does (the human-only door): he deletes a row; nothing else changes a sent prompt ----
 
 /** A prompt taken out of THIS floor's list (a password typed by mistake). */
 export function removePrompt(file: PromptsFile, floorId: string, promptId: string): { file: PromptsFile } | { refused: 'missing' } {
@@ -672,10 +668,12 @@ export interface PromptsWire {
   counts: { todo: number; done: number }
   keep: number
 }
-/** One floor's prompts, newest first, with the two counts (derived from `list` alone). A copy: the file is never handed out. */
+/** The row as a page is told of it: EVERY stored prompt is Executed (an older build's `list: 'todo'` is derived away here, the stored row is not changed). */
+const executed = (p: Prompt): Prompt => (p.list === 'done' ? p : { ...p, list: 'done' })
+/** One floor's prompts, newest first, all of them Executed (`todo` is 0: what he lines up to run later is his queue, not a floor's prompts). A copy: the file is never handed out. */
 export function promptsForWire(file: PromptsFile, floorId: string): PromptsWire {
-  const items = [...(file.floors[floorId]?.items ?? [])].sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || b.n - a.n)
-  return { prompts: items, counts: { todo: items.filter(p => p.list === 'todo').length, done: items.filter(p => p.list === 'done').length }, keep: MAX_PROMPTS_PER_FLOOR }
+  const items = [...(file.floors[floorId]?.items ?? [])].sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || b.n - a.n).map(executed)
+  return { prompts: items, counts: { todo: 0, done: items.length }, keep: MAX_PROMPTS_PER_FLOOR }
 }
 
 /** What the page believes about an answer it was sent: every row re-checked (a line that came over a wire is never trusted); anything odd is dropped, never drawn. */
@@ -687,9 +685,9 @@ export function cleanPrompts(raw: unknown): PromptsWire | null {
     const p = promptOf(item)
     if (p === null || seen.has(p.id)) continue
     seen.add(p.id)
-    out.push(p)
+    out.push(executed(p))
   }
-  return { prompts: out, counts: { todo: out.filter(p => p.list === 'todo').length, done: out.filter(p => p.list === 'done').length }, keep: MAX_PROMPTS_PER_FLOOR }
+  return { prompts: out, counts: { todo: 0, done: out.length }, keep: MAX_PROMPTS_PER_FLOOR }
 }
 
 // ---- the words of the page (kept here so a test can pin them without a browser) ----
@@ -711,8 +709,8 @@ export type PromptsListName = 'todo' | 'done'
 export const LIST_WORDS: Record<PromptsListName, string> = { todo: 'To execute', done: 'Executed' }
 export const listLabel = (list: PromptsListName, count: number): string => `${LIST_WORDS[list]} (${count})`
 export const PROMPTS_EMPTY: Record<PromptsListName, string> = {
-  todo: 'Nothing left to execute for this floor. Every prompt you send here is listed until it is done.',
-  done: 'No prompt of this floor is marked done yet.',
+  todo: 'Nothing queued: add prompts here.',
+  done: 'Nothing has been sent from this floor yet. Every prompt you send to a chat of it is listed here.',
 }
 /** How a prompt reached its chat, in words for the row (the plain chat box says nothing: it is the usual way). */
 export const VIA_WORDS: Record<PromptVia, string> = {
@@ -727,6 +725,7 @@ export const VIA_WORDS: Record<PromptVia, string> = {
  */
 export function updateWords(u: Pick<PromptUpdate, 'by' | 'state' | 'line'>): string | null {
   if (u.by === 'app') return null
+  // an older build let a person mark a prompt done or reopen it: the lines it wrote are still shown
   if (u.by === 'you') return u.state === 'reopened' ? 'You reopened it.' : 'You marked it done.'
   return u.line === '' ? STATE_WORDS[u.state] : `${STATE_WORDS[u.state]}: ${u.line}`
 }

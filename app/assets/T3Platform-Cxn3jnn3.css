@@ -1,0 +1,1 @@
+.t3-page{--t3-aside:clamp(15rem, 26cqw, 21rem);--t3-drawer:clamp(12rem, 40dvh, 28rem)}.t3-drawer{height:var(--t3-drawer)}@media (pointer:coarse){.t3-thread{padding-bottom:env(safe-area-inset-bottom)}}.t3-aside>nav{min-height:0}@media (prefers-reduced-motion:reduce){.t3-page *{scroll-behavior:auto}}

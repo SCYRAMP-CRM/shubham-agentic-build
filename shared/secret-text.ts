@@ -27,18 +27,22 @@ const SHAPES: RegExp[] = [
   /\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g,
   /\btskey-[A-Za-z0-9-]{10,}/g,
   /\bsad_[0-9a-f]{48}\b/g,
-  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+  /\beyJ[A-Za-z0-9_-]{8,300}\.[A-Za-z0-9_-]{8,4000}\.[A-Za-z0-9_-]{8,}/g,
 ]
 
 /** The password in an address: scheme://user:password@host. */
-const ADDRESS_LOGIN = /\b([a-z][a-z0-9+.-]*:\/\/[^\s/@:]+:)[^\s/@]+@/gi
+const ADDRESS_LOGIN = /\b([a-z][a-z0-9+.-]{0,30}:\/\/[^\s/@:]+:)[^\s/@]+@/gi
 
 /** A credential after its scheme: Bearer …, Basic …. */
 const SCHEME = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g
 
-/** A secret's name (with what goes before it in a longer name: CLAUDE_CODE_OAUTH_TOKEN, x-sad-token, db.password) and its = or :. */
+/**
+ * A secret's name (with what goes before it in a longer name: CLAUDE_CODE_OAUTH_TOKEN, x-sad-token, db.password) and its = or :.
+ * Every part that can repeat has an upper bound (F-457 review, 8 Dec 2026): an unbounded prefix, scheme or whitespace run made hiding quadratic in the text (20,000 characters of "a-a-a-" took
+ * seconds, and the hub hides the answers under the Prompts tab on its event loop). What is hidden is the same: the prefix, the scheme and the spaces stay as they were either way, only the value is replaced.
+ */
 const NAME =
-  String.raw`\b((?:[A-Za-z0-9]+[-_.])*(?:pass(?:word|wd|code|phrase)?|pwd|secret|token|api[-_]?key|apikey|access[-_]?key|private[-_]?key|client[-_]?secret|credentials?|authorization|auth|cookie|session[-_]?key|signature))(\s*["']?\s*(?:=>|[:=])\s*)`
+  String.raw`\b((?:[A-Za-z0-9]{1,40}[-_.]){0,6}(?:pass(?:word|wd|code|phrase)?|pwd|secret|token|api[-_]?key|apikey|access[-_]?key|private[-_]?key|client[-_]?secret|credentials?|authorization|auth|cookie|session[-_]?key|signature))(\s{0,100}["']?\s{0,100}(?:=>|[:=])\s*)`
 /** The value written after it, in quotes ("token": "a b c") or bare (password=…, API_KEY: …). */
 const NAMED_QUOTED = new RegExp(`${NAME}(["'\`])([^"'\`\\n]{1,300})\\3`, 'gi')
 const NAMED_BARE = new RegExp(`${NAME}([^\\s"'\`,;&)}\\][]{3,})`, 'gi')

@@ -10,6 +10,7 @@ import {
 } from '../../shared/auth.ts'
 import { isPersonAssistant, type Floor, type FloorAgent } from '../../shared/agentic.ts'
 import { OLD_STAFF_TYPING, type StaffTyping } from '../../shared/staff-typing.ts'
+import { UPSTREAM_ROUTE_PATTERNS } from '../../shared/hs-upstream.ts'
 import type { Auth } from '../auth/index.ts'
 import { authError, OPEN, type Caller } from '../auth/types.ts'
 
@@ -153,11 +154,20 @@ export const POLICY: readonly [string, RegExp, Rule][] = [
   ['DELETE', /^\/floors\/([^/]+)\/floor-notes\/([^/]+)$/, OWNER],
   // F-453: a floor's prompts: the list and what a person does with one. The first owner's page only (the handlers also ask humanOnly and firstOwnerOnly).
   ['GET', /^\/floors\/([^/]+)\/prompts$/, OWNER],
+  // F-457 slice 3: the answers under Executed prompts (GET with ?ids=): read from the chat's conversation at the moment it is looked at; the first owner's page only (the handler also asks humanOnly and firstOwnerOnly).
+  ['GET', /^\/floors\/([^/]+)\/prompts\/threads$/, OWNER],
   ['POST', /^\/floors\/([^/]+)\/prompts\/import-preview$/, OWNER],
   ['POST', /^\/floors\/([^/]+)\/prompts\/import$/, OWNER],
-  ['POST', /^\/floors\/([^/]+)\/prompts\/([^/]+)\/done$/, OWNER],
-  ['POST', /^\/floors\/([^/]+)\/prompts\/([^/]+)\/reopen$/, OWNER],
   ['DELETE', /^\/floors\/([^/]+)\/prompts\/([^/]+)$/, OWNER],
+  // F-457: his queue of prompts to run later (one list per person, not per floor): the first owner's own page only; human-only; every check comes before the queue file is read or written. (Mark done and Reopen are gone.)
+  ['GET', /^\/prompt-queue$/, OWNER],
+  ['POST', /^\/prompt-queue$/, OWNER],
+  ['POST', /^\/prompt-queue\/order$/, OWNER],
+  ['PATCH', /^\/prompt-queue\/([^/]+)$/, OWNER],
+  ['DELETE', /^\/prompt-queue\/([^/]+)$/, OWNER],
+  ['POST', /^\/prompt-queue\/([^/]+)\/send$/, OWNER],
+  // F-463: the upstream list of the Hindsight + T3 Code section (GET the rows, POST Check now, POST a row's status/note): the first owner's page only (the handlers also ask humanOnly and firstOwnerOnly). The three patterns are the ones agent/hs/upstream/routes.ts registers.
+  ...UPSTREAM_ROUTE_PATTERNS.map(([m, re]): [string, RegExp, Rule] => [m, re, OWNER]),
   // F-343: a goal added by hand in the goals curtain (the owner's page only; the route asks for a signed-in human and the first owner by id before it touches the CRM).
   ['POST', /^\/floors\/([^/]+)\/goals$/, OWNER],
   // F-344b: a goal changed by hand (the Edit goal form) and a goal's history read (the History modal): the owner's page only; the routes ask for a signed-in human and the first owner by id before the CRM is touched.
@@ -165,11 +175,13 @@ export const POLICY: readonly [string, RegExp, Rule][] = [
   ['GET', /^\/floors\/([^/]+)\/goals\/([^/]+)\/history$/, OWNER],
   // F-354: a note added to a goal's history by hand (the History modal): the owner's page only; the route asks for a signed-in human and the first owner by id before it touches the CRM.
   ['POST', /^\/floors\/([^/]+)\/goals\/([^/]+)\/notes$/, OWNER],
-  // F-335: a person's own goal reminders. Anyone signed in; each route asks for the signed-in CRM person itself (humanOnly) and answers that person's own, never another's.
-  ['GET', /^\/reminders$/, SIGNED],
-  ['POST', /^\/reminders$/, SIGNED],
-  ['PATCH', /^\/reminders\/([^/]+)$/, SIGNED],
-  ['DELETE', /^\/reminders\/([^/]+)$/, SIGNED],
+  // F-335: a person's goal reminders; each route asks for the signed-in CRM person itself (humanOnly) and answers that person's own, never another's. These four were SIGNED (any signed-in person) because the Shubham
+  // Reminders page had its own Access row (the Goals feature's); F-459 removed that page on Shubham's word and no feature names these routes any more (shared/access.ts), so the two layers agree: the OWNERS' only. The store, the
+  // handlers and the reminders already set are untouched; a reminder a non-owner had made is kept in the file, and is not shown to them any more.
+  ['GET', /^\/reminders$/, OWNER],
+  ['POST', /^\/reminders$/, OWNER],
+  ['PATCH', /^\/reminders\/([^/]+)$/, OWNER],
+  ['DELETE', /^\/reminders\/([^/]+)$/, OWNER],
   // F-336: agent tasks (the Shubham Agentic page): the owners of the app, each route asking for a signed-in person who is an administrator.
   ['GET', /^\/agent-tasks$/, OWNER],
   ['POST', /^\/agent-tasks$/, OWNER],

@@ -68,6 +68,8 @@ export function importChats(floor: Pick<Floor, 'agents'> & { name?: string }, o:
 /** The two things the APP types into a chat with no marker the chat view could know: the carry-on after a restart, and an agent task's brief (shared/agent-tasks.ts briefOf, reviewBriefOf). Neither is a person's prompt. */
 const APP_BRIEF = /^\s*\[Task (?:from the app|to check, from the app):/
 const typedByTheApp = (text: string): boolean => text.trim() === CONTINUE_TEXT || APP_BRIEF.test(text)
+/** THE test of "a person typed this" for a conversation's user row (the import's and the answer thread's, so they cannot disagree): no sender, no relay class, not a slash command or a shell line, and not one of the two lines the app types. */
+export const typedByPerson = (item: { from?: unknown; relay?: unknown; command?: boolean; text: string }): boolean => !item.from && !item.relay && !item.command && !typedByTheApp(item.text)
 
 export interface TypedPrompts {
   rows: Array<{ key: string; at: string; text: string; cut: boolean }>
@@ -116,11 +118,11 @@ export async function readTypedPrompts(file: string, tailBytes = IMPORT_TAIL_BYT
       for (const op of conv.feed(row)) {
         if (op.op !== 'add' || op.item.kind !== 'user') continue
         const item = op.item
-        if (item.from || item.relay || item.command || !item.at) continue
+        if (!typedByPerson(item) || !item.at) continue
         const time = Date.parse(item.at)
         if (Number.isNaN(time) || time < IMPORT_MIN_AT || time > now + IMPORT_AHEAD_MS) continue
         const at = new Date(time).toISOString()
-        if (!isoOk(at) || !IMPORT_KEY_RE.test(item.id) || typedByTheApp(item.text)) continue
+        if (!isoOk(at) || !IMPORT_KEY_RE.test(item.id)) continue
         // cut BEFORE anything else is done with it: a text can be 20,000 characters, and only what a prompt keeps (and a little more, so the cut is noticed) is ever looked at
         kept.push({ key: item.id, at, raw: item.text.length > 2 * PROMPT_TEXT_MAX ? item.text.slice(0, 2 * PROMPT_TEXT_MAX) : item.text })
         // a ring: only the newest are kept (trimmed in steps, so each row is not moved)

@@ -7,9 +7,8 @@ import {
   statusTarget,
   capture,
   chatMoved,
-  humanDone,
-  humanReopen,
   importPrompts,
+  messageReached,
   parsePrompts,
   planImport,
   promptsForWire,
@@ -63,7 +62,7 @@ export interface ImportPreview {
 export interface PromptsStore {
   /** This floor's prompts, newest first. Throws PromptsError('unreadable') for a damaged file. */
   list(floorId: string): PromptsWire
-  /** A person's send recorded as a new row in To execute. The same messageId seen again is the row it made. Throws PromptsError. */
+  /** A person's send recorded as a new row, Executed at once. The same messageId seen again is the row it made. Throws PromptsError. */
   capture(input: CaptureInput): { prompt: Prompt; existed: boolean }
   /** What the send came to. Never throws (a log line at most). `chatNow`: what the chat is seen doing at this moment, so a turn that began before the receipt came is not lost. */
   delivery(floorId: string, promptId: string, outcome: 'sent' | 'not-delivered' | 'not-confirmed', chatNow?: 'running' | 'question'): void
@@ -77,9 +76,9 @@ export interface PromptsStore {
   agentStatus(floorId: string, agentId: string, state: unknown, line: unknown, n?: unknown): { prompt: Prompt; kind: 'set' | 'line-only' }
   /** The number a status line without a number would land on for this chat (read only: the tool's rate gate keys on it), or null. */
   statusTarget(floorId: string, agentId: string): number | null
-  /** A person marks a prompt done / reopens it / deletes it (the human-only door of the routes). */
-  done(floorId: string, promptId: string): Prompt
-  reopen(floorId: string, promptId: string): Prompt
+  /** True when a send with this message id by this person to this chat already reached it (never throws: an unreadable file says false). */
+  reached(floorId: string, agentId: string, personId: string, messageId: string): boolean
+  /** A person deletes a row (the human-only door of the routes). */
   remove(floorId: string, promptId: string): void
   /** The human-only import: what it would add (nothing is written), then the same rows added. */
   importPreview(floorId: string, rows: readonly ImportRow[]): ImportPreview
@@ -120,7 +119,7 @@ export function createPrompts(o: {
     bad = null
     warm = true
     const next = new Set<string>()
-    for (const fl of Object.values(f.floors)) for (const p of fl.items) if (p.list === 'todo' && (p.state === 'sending' || p.state === 'sent' || p.state === 'chat-working' || p.state === 'at-question' || p.state === 'stopped')) next.add(p.chat.agentId)
+    for (const fl of Object.values(f.floors)) for (const p of fl.items) if (p.state === 'sending' || p.state === 'sent' || p.state === 'chat-working' || p.state === 'at-question' || p.state === 'stopped') next.add(p.chat.agentId)
     movable = next
   }
 
@@ -160,7 +159,7 @@ export function createPrompts(o: {
   }
   /**
    * The ONE place a change is written. A file over MAX_PROMPTS_FILE_BYTES reads as damaged at the next start (and every call then answers unreadable), so no writer may leave one: capture and the import keep it under the cap themselves, the other
-   * writers (a delivery receipt, a chip, a status line, a mark) only change a row and can push it over by a few bytes. Over the cap, the OLDEST finished rows (Executed) go, just enough (never a row in To execute, never `keep`, the row that was
+   * writers (a delivery receipt, a chip, a status line) only change a row and can push it over by a few bytes. Over the cap, the OLDEST finished rows go, just enough (never a prompt still open, never `keep`, the row that was
    * touched); still over, the write is REFUSED (nothing is written, the old file stays, the caller sees a failed write) and a log line says the floor and a count. What is remembered is what was really written.
    */
   const save = (next: PromptsFile, floorId: string, what: string, keep?: string) => {
@@ -169,7 +168,7 @@ export function createPrompts(o: {
     if (utf8Bytes(text) > MAX_PROMPTS_FILE_BYTES) {
       const fitted = shrinkToCap(next, keep === undefined ? undefined : new Set([keep]))
       if (fitted === null) {
-        o.log?.warn(`prompts not saved (the file would pass its size limit and only prompts to execute are left to drop): floor ${floorId.slice(0, 64)}, ${next.floors[floorId]?.items.length ?? 0} prompts`)
+        o.log?.warn(`prompts not saved (the file would pass its size limit and only open prompts are left to drop): floor ${floorId.slice(0, 64)}, ${next.floors[floorId]?.items.length ?? 0} prompts`)
         throw new PromptsError('write-failed')
       }
       out = fitted.file
@@ -238,19 +237,12 @@ export function createPrompts(o: {
     statusTarget(floorId, agentId) {
       return statusTarget(mustRead(), floorId, agentId)
     },
-    done(floorId, promptId) {
-      const before = mustRead()
-      const done = humanDone(before, floorId, promptId, iso())
-      if ('refused' in done) throw new PromptsError('missing')
-      if (!done.same) save(done.file, floorId, 'marked done', promptId)
-      return done.prompt
-    },
-    reopen(floorId, promptId) {
-      const before = mustRead()
-      const done = humanReopen(before, floorId, promptId, iso())
-      if ('refused' in done) throw new PromptsError('missing')
-      if (!done.same) save(done.file, floorId, 'reopened', promptId)
-      return done.prompt
+    reached(floorId, agentId, personId, messageId) {
+      try {
+        return messageReached(mustRead(), floorId, agentId, personId, messageId)
+      } catch {
+        return false
+      }
     },
     remove(floorId, promptId) {
       const before = mustRead()

@@ -24,8 +24,7 @@ export const MEMORY_ROUTE = '/memory'
 // "Agentic Platform(Old) is the current one"; "im goign to make new agentic platfomr"). LABEL SLICE: four NEW blank pages (their routes do not start with /agents/, and inRoute is segment-aware, so
 // /agents stays the Agentic Platform page and sectionFor's longest match never mixes them). The two (Old) pages and Memory (Shubham) are the existing ones, label only.
 export const PLATFORM_SHUBHAM_ROUTE = '/platform-shubham'
-export const PLATFORM_AKASH_ROUTE = '/platform-akash'
-export const AGENTS_AKASH_ROUTE = '/agents-akash'
+// F-460: the Agentic Platform (Akash) and Agents (Akash) pages (/platform-akash, /agents-akash) are gone, on Shubham's word (shared/removed-pages.ts); Memory (Akash) is not part of that and stays.
 export const MEMORY_AKASH_ROUTE = '/memory-akash'
 
 // F-340: "Agents (new)" is now Agents (Shubham): the same blank page, the same address and Access key (agents-new), only the words changed.
@@ -34,8 +33,6 @@ export const MEMORY_AKASH_ROUTE = '/memory-akash'
 // left them, so the router, the chooser, Settings > Access and the owner's list still name it from this one place; only its two sentences changed, as the Memory page's did (F-328). It left BLANK_PAGES below.
 export const AGENTS_NEW: BlankPage = { route: AGENTS_NEW_ROUTE, label: 'Agents (Shubham)', blurb: 'Your agents, just their names', key: 'agents-new', access: 'Shubham’s Agents page: add agents, each just a name. Only the owners can see or add them.' }
 export const PLATFORM_SHUBHAM: BlankPage = { route: PLATFORM_SHUBHAM_ROUTE, label: 'Agentic Platform (Shubham)', blurb: 'Its own floors, agent layer on', key: 'platform-shubham', access: 'Shubham’s Agentic Platform: its own floors and chats, starting empty and apart from the Old page, with the agent layer on (a new chat first asks which agent it is). Only the owners can see it.' }
-export const PLATFORM_AKASH: BlankPage = { route: PLATFORM_AKASH_ROUTE, label: 'Agentic Platform (Akash)', blurb: 'New platform for Akash, blank', key: 'platform-akash', access: 'Akash’s new Agentic Platform: blank for now.' }
-export const AGENTS_AKASH: BlankPage = { route: AGENTS_AKASH_ROUTE, label: 'Agents (Akash)', blurb: 'New Agents page for Akash, blank', key: 'agents-akash', access: 'Akash’s Agents page: blank for now.' }
 export const MEMORY_AKASH: BlankPage = { route: MEMORY_AKASH_ROUTE, label: 'Memory (Akash)', blurb: 'Memory for Akash: not connected yet', key: 'memory-akash', access: 'Akash’s memory layer: not connected yet, blank until its details come.' }
 // F-328 (his order o23ce): the Memory page is NOT blank any more (src/pages/MemoryPage.tsx, shared/memory-page.ts). Its address, label and Access key stay as F-320 made them, so the router, the chooser,
 // Settings > Access and the owner's list still name it from this one place; only its two sentences changed. This file keeps its name for now.
@@ -45,4 +42,4 @@ export const MEMORY: BlankPage = { route: MEMORY_ROUTE, label: 'Memory (Shubham)
  * The pages that are still blank (F-328 built the Memory page, F-374 the Agents (Shubham) page; F-340 added four; order oec00 / F-402 made Agentic Platform (Shubham) the floors page: it is a real page now, src/agentic/Agents.tsx at
  * its own address (shared/platform-door.ts), and keeps its address, label and Access key), in the menu's order.
  */
-export const BLANK_PAGES: readonly BlankPage[] = [PLATFORM_AKASH, AGENTS_AKASH, MEMORY_AKASH]
+export const BLANK_PAGES: readonly BlankPage[] = [MEMORY_AKASH]

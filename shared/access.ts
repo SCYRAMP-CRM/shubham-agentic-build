@@ -13,10 +13,10 @@
  */
 
 import { AGENT_DIRECTORY_ROUTE } from './agent-directory.ts'
-import { AGENTS_AKASH, AGENTS_NEW, MEMORY, MEMORY_AKASH, PLATFORM_AKASH, PLATFORM_SHUBHAM } from './blank-pages.ts'
+import { AGENTS_NEW, MEMORY, MEMORY_AKASH, PLATFORM_SHUBHAM } from './blank-pages.ts'
+import { HINDSIGHT_PAGES } from './hindsight-pages.ts'
 import { LIVE_CLASSIC_ROUTE, OLD_LEGACY_ROUTE, OLD_ROUTE } from './old-route.ts'
 import { QUICK_ROUTE } from './quick-page.ts'
-import { SHUBHAM_PAGES } from './shubham-pages.ts'
 
 export type AccessMode = 'owner' | 'people' | 'everyone'
 
@@ -72,17 +72,18 @@ export const FEATURES: readonly Feature[] = [
   { key: 'home', group: 'pages', label: 'Home', blurb: 'Where the app starts.', pages: ['/'] },
   { key: 'features', group: 'pages', label: 'Features', blurb: 'What is asked for and what is built (to read; ticking stays yours).', pages: ['/features'] },
   { key: 'themes', group: 'pages', label: 'Themes', blurb: 'The six looks, light and dark.', pages: ['/themes'] },
-  { key: 'agents', group: 'pages', label: 'Agentic Platform (Old)', blurb: 'Their floors and the agents shared with them, and making their own. What you shared stays open to them anyway.', pages: ['/agents', '/chats'] },
-  // F-340: the two NEW blank Agentic Platform pages, a row each, Only me like every page (the pages are in the menu's order, see src/app/nav.ts).
-  { key: PLATFORM_SHUBHAM.key, group: 'pages', label: PLATFORM_SHUBHAM.label, blurb: PLATFORM_SHUBHAM.access, pages: [PLATFORM_SHUBHAM.route] },
-  { key: PLATFORM_AKASH.key, group: 'pages', label: PLATFORM_AKASH.label, blurb: PLATFORM_AKASH.access, pages: [PLATFORM_AKASH.route] },
+  // F-460 (his words, 7 Dec 2026: "make horizontal bar / old / then keep agents old / and agentic platform old / and same for agents(shubham) and / agentic platform shubham"): these four rows are together, in the order the menus
+  // list them in two groups, "Old" then "Shubham" (shared/page-groups.ts; shared/page-groups.test.ts pins this order). Their keys, labels and addresses are as they were, so a saved choice keeps working.
   // Order obb81 (goal "Agents tab", step 1): every agent's definition, notes, memory files and last replies. Starts as Only me like every row; its
   // look at an agent's memory and replies (the brain route) stays the owner's even when the page is opened to someone (it is in no rule below).
   { key: 'agent-directory', group: 'pages', label: 'Agents (Old)', blurb: 'Every agent: what it does, edited here; its notes, memory files and last replies stay yours.', pages: [AGENT_DIRECTORY_ROUTE] },
-  // F-320 (his orders ofe1f, o67e8): two BLANK pages, a row each, Only me like every page.
+  { key: 'agents', group: 'pages', label: 'Agentic Platform (Old)', blurb: 'Their floors and the agents shared with them, and making their own. What you shared stays open to them anyway.', pages: ['/agents', '/chats'] },
+  // F-320 (his orders ofe1f, o67e8): Agents (Shubham), a row, Only me like every page; F-340: and the Agentic Platform page (Shubham), a row, Only me (F-460: their Akash twins are gone, shared/removed-pages.ts).
   { key: AGENTS_NEW.key, group: 'pages', label: AGENTS_NEW.label, blurb: AGENTS_NEW.access, pages: [AGENTS_NEW.route] },
-  // F-340: Agents (Akash), then Memory (Shubham) (the Memory page, label only) and Memory (Akash): a row each, Only me.
-  { key: AGENTS_AKASH.key, group: 'pages', label: AGENTS_AKASH.label, blurb: AGENTS_AKASH.access, pages: [AGENTS_AKASH.route] },
+  { key: PLATFORM_SHUBHAM.key, group: 'pages', label: PLATFORM_SHUBHAM.label, blurb: PLATFORM_SHUBHAM.access, pages: [PLATFORM_SHUBHAM.route] },
+  // "Hindsight + T3 Code" (7 Dec 2026), slice S1: the third group's two pages (shared/hindsight-pages.ts; shared/page-groups.ts lists them in this order). Only me like every page; the Agents page is locked (it will show what each agent remembers).
+  ...HINDSIGHT_PAGES.map(p => ({ key: p.key, group: 'pages' as const, label: p.label, blurb: p.access, pages: [p.route], ...(p.locked ? { locked: p.locked } : {}) })),
+  // F-340: Memory (Shubham) (the Memory page, label only) and Memory (Akash): a row each, Only me. (F-460: Agents (Akash) is gone.)
   { key: MEMORY.key, group: 'pages', label: MEMORY.label, blurb: MEMORY.access, pages: [MEMORY.route] },
   { key: MEMORY_AKASH.key, group: 'pages', label: MEMORY_AKASH.label, blurb: MEMORY_AKASH.access, pages: [MEMORY_AKASH.route] },
   { key: 'old-reader', group: 'pages', label: 'Live talking', blurb: 'Questions about the old app, answered in seconds (both Live talking pages).', pages: [OLD_ROUTE, OLD_LEGACY_ROUTE, LIVE_CLASSIC_ROUTE] },
@@ -108,8 +109,7 @@ export const FEATURES: readonly Feature[] = [
   { key: 'paperclip', group: 'pages', label: 'Paperclip', blurb: 'Goals, issues and runs (empty for now).', pages: ['/paperclip'] },
   { key: 'schedules', group: 'pages', label: 'Schedules', blurb: 'Scheduled runs (empty for now).', pages: ['/schedules'] },
   { key: 'phone-app', group: 'pages', label: 'Phone app', blurb: 'The Android apps, to download.', pages: ['/phone-app'] },
-  // F-335 (his words: keep what he is building apart, with his name first): the pages of his own group, a row each, Only me like every page (shared/shubham-pages.ts).
-  ...SHUBHAM_PAGES.map((p): Feature => ({ key: p.key, group: 'pages', label: p.label, blurb: p.access, pages: [p.route], ...(p.locked ? { locked: p.locked } : {}) })),
+  // F-459: the three pages of Shubham's own group (Shubham Agentic, Memory and Reminders) are gone, on his word: no Access row for them (shared/removed-pages.ts). A choice already kept for one is read as no feature's and ignored.
   // PC control's tabs (order odbd8's list of tabs; the page itself is above).
   { key: 'pc-chats', group: 'pc-control', label: 'Chat 1 and Chat 2', blurb: 'Each PC’s two pinned chats (a chat restricted to someone stays so).', needs: 'pc-control' },
   { key: 'pc-screen', group: 'pc-control', label: 'Screen', blurb: 'Controlling a PC’s screen.', needs: 'pc-control', locked: 'It controls your PCs’ screens and keyboards.' },
@@ -263,11 +263,7 @@ export const ROUTES: readonly RouteRule[] = [
   r('WS', '\\/speech\\/stream', ['voice']),
   // Goals and the CRM: on the person's own CRM sign-in (agent/agentic/index.ts, the CRM proxy).
   r('*', `${A}\\/crm-proxy\\/.*`, ['goals', 'crm']),
-  // F-335: a person's own goal reminders (agent/agentic/reminders.ts): the feature of the Shubham Reminders page (shared/shubham-pages.ts), where they are made and read. Each person's own: the routes work from the signed-in person, never from the request.
-  r('GET', `${A}\\/reminders`, ['shubham-reminders']),
-  r('POST', `${A}\\/reminders`, ['shubham-reminders']),
-  r('PATCH', `${A}\\/reminders\\/[^/]+`, ['shubham-reminders']),
-  r('DELETE', `${A}\\/reminders\\/[^/]+`, ['shubham-reminders']),
+  // F-459: the four /reminders routes had the feature of the Shubham Reminders page; it is gone, so no feature opens them to a person any more (the owner's only, as any route no feature names). The reminder store and the routes are as they were (agent/agentic/reminders.ts).
   // CRM files: the CRM's own operations, which order oc186's slice 2 (Agent 5) runs on the person's own CRM session. Inert while 'crm-files' is
   // locked; that slice unlocks it. The PC's own parts (the drive, pins, spool, uploads) are listed nowhere, so they stay the owner's.
   r('GET', `${A}\\/crm-files\\/(status|children|search|node|file|versions|sync\\/log)`, ['crm-files']),

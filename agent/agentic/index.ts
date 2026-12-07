@@ -203,7 +203,7 @@ import { SBSKRRT_ID, type ChatOwner, type ChatShare } from '../../shared/auth.ts
 import type { FeatureAccess } from '../auth/feature-access.ts'
 import type { Auth } from '../auth/index.ts'
 import { authError, OPEN, type Caller } from '../auth/types.ts'
-import { FLOOR_PLATFORM_WORDS, parseNewFloorPlatform, readFloorPlatform } from '../../shared/floor-platform.ts'
+import { FLOOR_PLATFORM_WORDS, ownersOnlyWords, parseNewFloorPlatform, readFloorPlatform } from '../../shared/floor-platform.ts'
 import { GOALS_CRM_PATH, routeRule } from '../../shared/access.ts'
 import { createAccess, policyKey, ruleOf, SBSKRRT_OWNER, type Need, type Rule } from './access.ts'
 import { PERSON_DOOR_REFUSED, personChartTouches, personDoorOf, personSocketOf } from './person-assistant-doors.ts'
@@ -245,6 +245,11 @@ import { markedHuman, memberHumanRoute, memberSenderRoute } from './member-human
 import { PROMPT_ID_RE, PROMPT_STATUS_WORDS, PROMPTS_WORDS, createStatusGate } from '../../shared/prompts.ts'
 import { importChats, readImportRows } from './prompts-import.ts'
 import { PromptsError, createPrompts } from './prompts.ts'
+import { createPromptQueue } from './prompt-queue.ts'
+import { createPromptQueueRoutes, type QueueTargetFloor } from './prompt-queue-routes.ts'
+import { createPromptThreadRoutes, type ChatFile } from './prompt-thread-routes.ts'
+import { createChatTextReader } from './prompt-threads.ts'
+import { registerUpstreamRoutes } from '../hs/upstream/index.ts'
 import { createReminders } from './reminders.ts'
 import { createAgentTasks } from './agent-tasks.ts'
 import { createAgentMemory } from './agent-memory.ts'
@@ -685,6 +690,8 @@ export interface AgenticOptions {
   /** How long after the agent starts a chat that does not ask for the new list by itself is left alone (120 s), and how often it is looked at (60 s). Tests shorten them. */
   toolsRefreshGraceMs?: number
   toolsRefreshEveryMs?: number
+  /** F-463: start the upstream watch's timer (the app's main.ts says true; left out, as in every test, it never starts and nothing polls GitHub). */
+  upstreamWatch?: boolean
   /** F-294, tests: how long a chat must be away from its question before the prompts a person ignored in it are let go (3 s: a state that blinks while a chat paints must not undo an ignore). */
   approvalIgnoreGraceMs?: number
   /** Claude subscription failover: how long a chat told /exit gets to end itself before it is stopped the usual way (15 s). Tests shorten it. */
@@ -6833,8 +6840,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
       return { ...made, agentAsk: agentAskAnswer }
     })
   }
-  /** Order o0a22: whether a floor was made on the Agentic Platform (Shubham) page (its tag, shared/floor-platform.ts), so that a chat added to it always has an agent. A floor that is not there is not: the create then fails as it always did. */
-  const onShubhamPage = (floorId: string): boolean => readFloorPlatform(floors.get(floorId)?.platform) === 'shubham'
+  /** Order o0a22: whether a floor was made on one of the pages that ask "Which agent?" (its tag, shared/floor-platform.ts: the Agentic Platform (Shubham) page, and the Hindsight + T3 page), so that a chat added to it always has an agent. A floor that is not there is not: the create then fails as it always did. */
+  const onShubhamPage = (floorId: string): boolean => readFloorPlatform(floors.get(floorId)?.platform) !== undefined
   /** TRIAD memory step 3: the guard of the chat-link routes, and who is asking: the agent record and the signed-in owner as the one access function knows them. A caller with no usable person id is refused. */
   function agentRecordsAsker(r: MountRequest): { records: AgentRecords; asker: NonNullable<ReturnType<typeof humanAsker>> } {
     const records = agentRecordsOwner(r)
@@ -7131,7 +7138,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
   function promptAuthor(r: MountRequest | undefined): { id: string; name: string } | null {
     if (!r) return null
     try {
-      const member = r.caller !== undefined && memberSenders.has(r.caller)
+      // a paired member PC's page: its typed send (memberSenders) or the send of one of his QUEUED prompts (the queue's Send frame is a human frame, memberHumans: the same person, checked by the same mark)
+      const member = r.caller !== undefined && (memberSenders.has(r.caller) || markedHuman(memberHumans, r.caller))
       const person = promptPerson(member ? r.caller : requireCrmHuman(o.auth, r))
       // a paired member PC sends the person's name along with the id: the name shown is the one this hub's own directory has for that id (the id decides who it is; a name from a modified member is never shown), the member's own only when the hub does not know the person
       if (member && person) return { id: person.id, name: o.auth?.directory().find(u => u.id.toLowerCase() === person.id)?.name || person.name }
@@ -7147,7 +7155,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
   }
   const noPrompt: PromptHandle = { sent() {}, failed() {} }
   /**
-   * A person's send, recorded as a prompt in To execute, BEFORE it is delivered: Enter still sends at once and nothing here can hold it, change it or fail it (a throw while recording is a log line and the send goes on). `sent` and `failed` say how
+   * A person's send, recorded as a prompt (Executed at once), BEFORE it is delivered: Enter still sends at once and nothing here can hold it, change it or fail it (a throw while recording is a log line and the send goes on). `sent` and `failed` say how
    * the delivery ended (sayTo's own onSent, and the code of its refusal). Called at the three human routes only (say, send-as-me, say-direct) and only with a person (promptAuthor): a chat's key, the open app and a machine record nothing. Not for a chat that is a person's own Assistant or the Orchestrator.
    */
   function capturePrompt(floorId: string, agentId: string, author: { id: string; name: string } | null, body: string, via: 'chat-box' | 'send-as-me' | 'direct', messageId: string | null): PromptHandle {
@@ -7174,7 +7182,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
       return noPrompt
     }
   }
-  /** What the chats are seen doing, as chips on their prompts (never the list). After the voice holds, in its own try: the chips are a convenience and never the chat's business. */
+  /** What the chats are seen doing, as chips on their prompts. After the voice holds, in its own try: the chips are a convenience and never the chat's business. */
   function promptChips(states: Readonly<Record<string, ChatState>>) {
     try {
       if (!prompts.anyWatching()) return
@@ -7197,7 +7205,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
   }
 
   /**
-   * F-453: the routes of a floor's prompts (list, mark done, reopen, delete). The first owner's own page only, in this order and every step BEFORE the prompts file is read or written: a chat's key and every non-person are refused (humanOnly), every
+   * F-453: the routes of a floor's prompts (list, import, delete). The first owner's own page only, in this order and every step BEFORE the prompts file is read or written: a chat's key and every non-person are refused (humanOnly), every
    * administrator who is not the first owner by id (firstOwnerOnly), a floor id that is not well formed or not a floor of this app (404), a prompt id that is not a prompt id (404). Agents have NO route here: what an agent writes is a status line,
    * through its own tool, never through these. A damaged file is never written over (503). The log lines are a floor id and a count.
    */
@@ -7277,24 +7285,6 @@ export function createAgentic(o: AgenticOptions): Agentic {
       return promptsFailed(e)
     }
   }
-  function promptDone(r: MountRequest, floorId: string, promptId: string) {
-    promptsGate(r, floorId, promptId)
-    promptsNoBody(r)
-    try {
-      return { ok: true, prompt: prompts.done(floorId, promptId) }
-    } catch (e) {
-      return promptsFailed(e)
-    }
-  }
-  function promptReopen(r: MountRequest, floorId: string, promptId: string) {
-    promptsGate(r, floorId, promptId)
-    promptsNoBody(r)
-    try {
-      return { ok: true, prompt: prompts.reopen(floorId, promptId) }
-    } catch (e) {
-      return promptsFailed(e)
-    }
-  }
   function promptDelete(r: MountRequest, floorId: string, promptId: string) {
     promptsGate(r, floorId, promptId)
     promptsNoBody(r)
@@ -7305,6 +7295,60 @@ export function createAgentic(o: AgenticOptions): Agentic {
       return promptsFailed(e)
     }
   }
+
+  /**
+   * F-457: a person's QUEUE of prompts to run later (his own list, one per person, not per floor): human-only, the first owner only, in prompt-queue-routes.ts. The chats he can pick are the ones he may type into (access.mayType) without a person's own
+   * Assistant or the Orchestrator (a send there is not recorded as a prompt, so a queued row sent there would vanish without reaching Executed). Send is the chat box's own typed send (typedSend), with the row's id as the message id.
+   */
+  const queueChat = (floor: Floor, a: FloorAgent, c: Caller) => access.mayType(c, a) && !isPersonAssistant(a) && !isOrchestratorAgent(floor.name, a)
+  const promptQueueRoutes = createPromptQueueRoutes({
+    store: createPromptQueue({ dir: o.dir, log: o.log }),
+    log: o.log,
+    person(r) {
+      humanOnly(r)
+      firstOwnerOnly(callerOf(r), `${r.method} ${AGENT_API_PREFIX}${AGENTIC_PREFIX}${r.rest}`)
+      return callerOf(r).person!.id
+    },
+    targets(r): QueueTargetFloor[] {
+      const c = callerOf(r)
+      return allFloors()
+        .map(f => ({ id: f.id, name: f.name, chats: f.agents.filter(a => queueChat(f, a, c)).map(a => ({ id: a.id, name: a.name, role: a.role })) }))
+        .filter(f => f.chats.length > 0)
+    },
+    place(r, floorId, agentId) {
+      const floor = allFloors().find(f => f.id === floorId)
+      if (!floor) throw Object.assign(apiError(404, 'That floor is not there any more.'), { code: 'queue-target-gone' })
+      const agent = floor.agents.find(a => a.id === agentId)
+      if (!agent) throw Object.assign(apiError(404, 'That chat is not on that floor any more.'), { code: 'queue-target-gone' })
+      if (isPersonAssistant(agent) || isOrchestratorAgent(floor.name, agent)) throw Object.assign(apiError(403, 'A queued prompt cannot go to an Assistant or the Orchestrator chat.'), { code: 'queue-target-not-allowed' })
+      if (!access.mayType(callerOf(r), agent)) throw Object.assign(apiError(403, 'You may not type into that chat.'), { code: 'queue-target-not-allowed' })
+    },
+    send: (r, floorId, agentId, text, messageId) => typedSend(r, floorId, agentId, text, () => ({ messageId })),
+    reached: (floorId, agentId, personId, messageId) => prompts.reached(floorId, agentId, personId, messageId),
+  })
+  /**
+   * F-457 slice 3: the answers under Executed prompts, read from the chat's own conversation when the page asks (prompt-thread-routes.ts). Here only the lookup of WHERE a chat's conversations are: its current session first, then the older
+   * ones (a chat that was resumed or converted), newest first and at most four; a Claude file is looked for in the projects folder, a Codex one by its thread; an OpenCode chat's is not read.
+   */
+  const promptThreadRoutes = createPromptThreadRoutes({
+    gate: (r, floorId) => promptsGate(r, floorId),
+    list: floorId => prompts.list(floorId).prompts,
+    reader: createChatTextReader(),
+    chat(floorId, agentId) {
+      const a = allFloors().find(f => f.id === floorId)?.agents.find(x => x.id === agentId)
+      if (!a) return null
+      const files: ChatFile[] = []
+      const engine = engineFor(a)
+      if (engine === 'opencode') files.push({ engine, file: null })
+      else files.push({ engine, file: a.sessionId ? findTranscript(a.sessionId, projectsDir) : null })
+      const older = [...(a.conversationHistory ?? [])].filter(h => h.sessionId !== a.sessionId).sort((x, y) => Date.parse(y.recordedAt) - Date.parse(x.recordedAt)).slice(0, 4)
+      for (const h of older) {
+        if (h.engine === 'opencode') files.push({ engine: 'opencode', file: null })
+        else files.push({ engine: h.engine, file: h.engine === 'codex' ? (h.codexThread && o.codex ? findRollout(o.codex.paths.home, h.codexThread) : null) : claudeTranscript(h.sessionId, projectsDir) })
+      }
+      return { files, here: !a.homePc || a.homePc === self().id, pcName: a.homePcName }
+    },
+  })
 
   /**
    * F-447 (his: "notes in the chat windows ... only written by human for tracking each floor"): the four routes of a floor's notes (GET the list, POST a note, PATCH its text, DELETE it). The first owner's own page only. In this order, and
@@ -8901,8 +8945,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
         if (done !== 'ok' && done !== 'same') throw apiError(WAIT_STATUS[done], WAIT_WORDS[done])
         return json({ ok: true, note: WAIT_OK_WORDS })
       }
-      // F-453: this agent writes a STATUS LINE on a prompt of ITS OWN chat (the floor and the agent are the calling chat's, never an argument). It can add a status and nothing else: prompts.agentStatus has no way to make, edit or delete a prompt, or to
-      // move a row out of Executed; the answer repeats no word of the prompt or of the line, only its number and the time it was sent.
+      // F-453: this agent writes a STATUS LINE on a prompt of ITS OWN chat (the floor and the agent are the calling chat's, never an argument). It can add a status and nothing else: prompts.agentStatus has no way to make, edit or delete a prompt (every prompt a person sent is Executed, so `list` in the answer is always Executed); the answer repeats no word of the prompt or of the line, only its number and the time it was sent.
       case 'prompt_status': {
         // the gate is per PROMPT: with no number, the prompt the line would land on (the oldest open one), so a chat that finishes A and then B in a minute is not braked on B
         let hit: number | null = typeof args.n === 'number' ? args.n : null
@@ -8919,7 +8962,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
         try {
           const done = prompts.agentStatus(floor.id, agent.id, args.state, args.line, args.n)
           promptStatusGate.record(agent.id, key)
-          return json({ ok: true, prompt: `#${done.prompt.n}`, sent: done.prompt.at.slice(11, 16) + ' UTC', list: done.prompt.list === 'done' ? 'Executed' : 'To execute', note: PROMPT_STATUS_WORDS.ok })
+          return json({ ok: true, prompt: `#${done.prompt.n}`, sent: done.prompt.at.slice(11, 16) + ' UTC', list: 'Executed', note: PROMPT_STATUS_WORDS.ok })
         } catch (e) {
           if (!(e instanceof PromptsError)) throw apiError(503, PROMPT_STATUS_WORDS.write)
           switch (e.kind) {
@@ -9802,6 +9845,24 @@ export function createAgentic(o: AgenticOptions): Agentic {
   const deviceLog = (detail: string, by: string) => approvalLog.add({ kind: 'device', floor: '', agent: '', pc: self().name, sessionId: '', detail, by })
   function retiredApprovalDevices(): never { throw Object.assign(apiError(410, 'Approval-device enrollment was removed. Sign in through CRM; no device registration is used.'), { code: 'approval-devices-retired' }) }
 
+  /**
+   * A person's typed send to a chat, as the chat box makes it (POST .../say) and as a queued prompt's Send makes it (prompt-queue-routes.ts): ONE function, so the two cannot disagree. F-118: typing into a chat that is running is for whoever may
+   * type; starting a stopped one is the owner's. F-453: the send is recorded as a prompt, Executed at once (a chat's key, the open app and a machine record nothing); recording can never hold, change or fail the send. `intentOf` is asked after the
+   * rights check, as the route always did.
+   */
+  function typedSend(r: MountRequest, id: string, agentId: string, body: string, intentOf: () => Omit<SayRequest, 'text'>): Promise<SayAnswer> {
+    const a = agentOf(floorOf(id), agentId)
+    if (!(a.sessionId && whereAll()[a.sessionId]) && access.rights(callerOf(r), a)?.can !== 'owner') {
+      access.deny(callerOf(r), `POST say`, a.sessionId)
+      throw authError(403, 'That chat is not running, and only its owner can start it.', 'not-yours')
+    }
+    const intent = intentOf()
+    const prompt = capturePrompt(id, agentId, promptAuthor(r), body, 'chat-box', intent.messageId ?? null)
+    return sayTo(id, agentId, body, intent, callerOf(r), sid => prompt.sent(sid)).then(
+      answer => (prompt.sent(), answer),
+      e => { prompt.failed(e); throw e },
+    )
+  }
   /** One durable intent; neither a timeout nor reopening the chat replays its paste. */
   async function sayTo(id: string, agentId: string, body: string, intent: Omit<SayRequest, 'text'> = {}, actor: Caller = OPEN, onSent?: (sid: string) => void, humanAuthority?: () => boolean): Promise<SayAnswer> {
     const owner = deliveryActor({ caller: actor })
@@ -11020,13 +11081,28 @@ export function createAgentic(o: AgenticOptions): Agentic {
     ['POST', /^\/floors\/([^/]+)\/floor-notes$/, ([floorId], r) => floorNoteAdd(r, floorId)],
     ['PATCH', /^\/floors\/([^/]+)\/floor-notes\/([^/]+)$/, ([floorId, noteId], r) => floorNoteEdit(r, floorId, noteId)],
     ['DELETE', /^\/floors\/([^/]+)\/floor-notes\/([^/]+)$/, ([floorId, noteId], r) => floorNoteDelete(r, floorId, noteId)],
-    // F-453: a floor's prompts (the first owner's page only, human-only): the list, mark done, reopen, delete.
+    // F-453: a floor's prompts (the first owner's page only, human-only): the list, the import, delete one row. (Mark done and Reopen are gone: every prompt a person sent is Executed.)
     ['GET', /^\/floors\/([^/]+)\/prompts$/, ([floorId], r) => promptsList(r, floorId)],
+    // F-457 slice 3: the answers under Executed prompts (before the DELETE of one prompt, whose pattern would also take this path)
+    ['GET', /^\/floors\/([^/]+)\/prompts\/threads$/, async ([floorId], r) => {
+      try {
+        return await promptThreadRoutes.threads(r, floorId!)
+      } catch (e) {
+        // only the prompts file's own failures get its fixed words; a refusal of the gate or of the ids (403, 404, 400) passes as it is
+        if (e instanceof PromptsError) return promptsFailed(e)
+        throw e
+      }
+    }],
     ['POST', /^\/floors\/([^/]+)\/prompts\/import-preview$/, ([floorId], r) => promptsImportPreview(r, floorId)],
     ['POST', /^\/floors\/([^/]+)\/prompts\/import$/, ([floorId], r) => promptsImportRun(r, floorId)],
-    ['POST', /^\/floors\/([^/]+)\/prompts\/([^/]+)\/done$/, ([floorId, promptId], r) => promptDone(r, floorId, promptId)],
-    ['POST', /^\/floors\/([^/]+)\/prompts\/([^/]+)\/reopen$/, ([floorId, promptId], r) => promptReopen(r, floorId, promptId)],
     ['DELETE', /^\/floors\/([^/]+)\/prompts\/([^/]+)$/, ([floorId, promptId], r) => promptDelete(r, floorId, promptId)],
+    // F-457: his queue of prompts to run later (one list per person; human-only, the first owner only; the routes are in prompt-queue-routes.ts)
+    ['GET', /^\/prompt-queue$/, (_, r) => promptQueueRoutes.list(r)],
+    ['POST', /^\/prompt-queue$/, (_, r) => promptQueueRoutes.add(r)],
+    ['POST', /^\/prompt-queue\/order$/, (_, r) => promptQueueRoutes.order(r)],
+    ['PATCH', /^\/prompt-queue\/([^/]+)$/, ([id], r) => promptQueueRoutes.edit(r, id!)],
+    ['DELETE', /^\/prompt-queue\/([^/]+)$/, ([id], r) => promptQueueRoutes.remove(r, id!)],
+    ['POST', /^\/prompt-queue\/([^/]+)\/send$/, ([id], r) => promptQueueRoutes.send(r, id!)],
     // F-343 (his "yes please do it"): a goal added by hand in a floor's goals curtain. The owner's page only; every check comes before the CRM is called (addGoalByHand); the ONE other caller of crmGoals.add is the chat tool.
     ['POST', /^\/floors\/([^/]+)\/goals$/, ([floorId], r) => addGoalByHand(r, floorId)],
     // F-344b (his "add edit goals also"; "the view history button also with each task"): a goal changed by hand, and a goal's history read. The owner's page only; every check comes before the CRM is called; the history route only ever reads.
@@ -11148,7 +11224,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
         // (else 400), and only the owners may tag a floor (else 403: a person's floor must never leave the Old page, where they can see it). Absent: exactly as before, no tag.
         const page = parseNewFloorPlatform(r.body)
         if (!page.ok) throw apiError(400, FLOOR_PLATFORM_WORDS.bad)
-        if (page.platform && !access.isAdmin(callerOf(r))) throw authError(403, FLOOR_PLATFORM_WORDS.ownersOnly, 'admin-only')
+        if (page.platform && !access.isAdmin(callerOf(r))) throw authError(403, ownersOnlyWords(page.platform), 'admin-only')
         return askedCreate(
           r,
           made => ({ floor: made.floor, agent: made.floor.agents.find(a => a.isBoss) ?? made.floor.agents[0] }),
@@ -11755,22 +11831,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
     [
       'POST',
       /^\/floors\/([^/]+)\/agents\/([^/]+)\/say$/,
-      ([id, agentId], r): Promise<SayAnswer> => {
-        const body = text(isObject(r.body) ? r.body.text : undefined, 'text', MAX_SAY_TEXT)
-        // F-118: typing into a chat that is running is for whoever may type; starting a stopped one is the owner's.
-        const a = agentOf(floorOf(id), agentId)
-        if (!(a.sessionId && whereAll()[a.sessionId]) && access.rights(callerOf(r), a)?.can !== 'owner') {
-          access.deny(callerOf(r), `POST say`, a.sessionId)
-          throw authError(403, 'That chat is not running, and only its owner can start it.', 'not-yours')
-        }
-        const intent = sayIntent(r.body)
-        // F-453: a person's typed send is a prompt, listed in To execute as it goes (a chat's key, the open app and a machine record nothing). Recording can never hold, change or fail the send.
-        const prompt = capturePrompt(id, agentId, promptAuthor(r), body, 'chat-box', intent.messageId ?? null)
-        return sayTo(id, agentId, body, intent, callerOf(r), sid => prompt.sent(sid)).then(
-          answer => (prompt.sent(), answer),
-          e => { prompt.failed(e); throw e },
-        )
-      },
+      ([id, agentId], r): Promise<SayAnswer> => typedSend(r, id, agentId, text(isObject(r.body) ? r.body.text : undefined, 'text', MAX_SAY_TEXT), () => sayIntent(r.body)),
     ],
     [
       // Settings > Chats > direct send (default off, per person and device): the OLD way. Exactly one typeInto{human,confirmed:false} into a
@@ -12020,6 +12081,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
   ]
 
   const callerOf = (r: MountRequest): Caller => r.caller ?? OPEN
+  // F-463: the upstream list of the Hindsight + T3 Code section (agent/hs/upstream/): its three routes (owner only, human-only) and its timer (the hub only; never under node --test).
+  const upstream = registerUpstreamRoutes(routes, { dir: o.dir, log: o.log, runsHere: () => mode() !== 'member', humanOnly, firstOwnerOnly, callerOf, nameOf: c => access.ownerOf(c).name, startTimer: o.upstreamWatch === true })
 
   function workflowExecutionAgent(id: string, agentId: string): FloorAgent {
     const floor = floorOf(id), agent = agentOf(floor, agentId)
@@ -13304,6 +13367,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
     close() {
       // The chats are about to be closed with the app: what is open now is what the next start reopens.
       closing = true
+      upstream.close()
       goalProgress.close()
       orgDefault.close()
       serverData.close()
