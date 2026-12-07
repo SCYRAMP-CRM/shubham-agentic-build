@@ -3,7 +3,7 @@ import { createPcControlStore, isPcControl, immutablePcControl, pcControlError, 
 import type { PcControlAnswer, PcControlWorkspace, PcControlCapability, PcControlSlot } from '../../shared/pc-control.ts'
 import { executionIdentityOf, requireLegacyExecution, requireRunningEngine, engineUpdateRequired, type RuntimeEngine } from './runtime-engine.ts'
 import { requireMessageExecution } from './message-execution.ts'
-import { assertExecutionCAS, normalizeExecution, snapshotAgentExecution, type ExecutionIdentity } from '../../shared/chat-execution.ts'
+import { CODEX_IN_CLAUDE_PROFILE, assertExecutionCAS, normalizeExecution, snapshotAgentExecution, type ExecutionIdentity } from '../../shared/chat-execution.ts'
 import { createExecutionService } from './execution-service.ts'
 import { executionLaunchCwd } from './execution-launch.ts'
 import { chatExecutionActor } from './execution-chat-actor.ts'
@@ -151,7 +151,7 @@ import { STAFF_SEND_NOT_RECORDED, createStaffSendRecord, describeStaffSend } fro
 import { staffMayScreen } from '../../shared/staff-screen.ts'
 import { createFenceStore, type FenceReason } from './staff-fence.ts'
 import { createOfflineSettings, OFFLINE_AFTER_MS } from './offline.ts'
-import { CODEX_EFFORTS, CODEX_MODEL_MAX, engineOf, type AgentEngine, type CodexEffort, type CodexStatus } from '../../shared/codex.ts'
+import { CODEX_EFFORTS, CODEX_MODEL_MAX, ENGINE_CHANGE_MESSAGE, SOL_PRESET, engineOf, isCodexServiceTier, type AgentEngine, type CodexEffort, type CodexStatus } from '../../shared/codex.ts'
 import type { CodexManager } from '../codex/index.ts'
 import { parseVersion } from '../codex/find.ts'
 import { dependencyReport } from './dependencies.ts'
@@ -356,6 +356,8 @@ const NEEDS_SERVER = new Set([
   // F-444: a name and a home PC are the Server's (the hub keeps both), so a chat of a floor made on a PC alone has no use of these two.
   'agent_rename',
   'agent_set_home',
+  // F-455: an agent's engine, model and effort are the hub's too (the floor store and its switch live there).
+  'agent_set_engine',
   'ui_screen',
   'ui_control',
   'ui_modules',
@@ -457,6 +459,8 @@ const ADMIN_TOOLS = new Set([
   // F-444: an agent's name and its home PC are the owner's to change (agent_rename, agent_set_home).
   'agent_rename',
   'agent_set_home',
+  // F-455: so is its engine, model and effort (agent_set_engine).
+  'agent_set_engine',
 ])
 
 /**
@@ -2929,7 +2933,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
         const def = registry[name]
         mcp[name] = { command: def.command, args: def.args, ...(def.env && Object.keys(def.env).length ? { env: def.env } : {}) }
       }
-      writeProfile(cx.paths, { sessionId: sid, cwd, brief, model: agent.codexModel || dflt.codexModel || '', effort: agent.codexEffort || dflt.codexEffort || '', mcp, ...(cx.credentialEnv() ? { keyVar: cx.credentialEnv()!.name } : {}) })
+      writeProfile(cx.paths, { sessionId: sid, cwd, brief, model: agent.codexModel || dflt.codexModel || '', effort: agent.codexEffort || dflt.codexEffort || '', serviceTier: agent.codexServiceTier || dflt.codexServiceTier || '', mcp, ...(cx.credentialEnv() ? { keyVar: cx.credentialEnv()!.name } : {}) })
       log?.info(`chat ${sid.slice(0, 8)}: Codex, MCP servers ${Object.keys(mcp).join(', ')}`)
       const startedMs = Date.now()
       chats.start({
@@ -8325,6 +8329,36 @@ export function createAgentic(o: AgenticOptions): Agentic {
         log?.info(`${agent.name} set the home of ${a.name} on ${f.name} to ${target.name}${now.name !== a.name ? ` (now called ${now.name})` : ''}`)
         return `${a.name} on ${f.name} now lives on ${target.name}${now.name !== a.name ? `, and is called ${now.name}` : ''}. Its chat was not started: the next open starts it there, with its conversation${target.id === self().id ? '' : ` (${target.name} fetches the Server's copy)`}.`
       }
+      // F-455 (Shubham, 7 Dec 2026: "I don't want you to use UI. I wanted you to do it using internal tools"): the owner's door to an agent's engine, model and effort. The engine change is the floor's own switch (patchFloor with
+      // confirmNewConversation, the one the PC Control 'engine' action uses), so the conversation is carried over by the floor service or the switch is refused; model and effort on the same engine go through tuneAgent. It never starts or stops a chat.
+      case 'agent_set_engine': {
+        // A chat is named by session_id (as app_stop_chat and app_set_effort do) or by floor + agent; both given must be the same chat.
+        if (args.sessionId !== undefined && args.session_id !== undefined && args.sessionId !== args.session_id) throw apiError(400, 'sessionId and session_id are the same field and differ: give one.')
+        const sidArg = args.session_id !== undefined ? args.session_id : args.sessionId
+        const named = args.floor !== undefined || args.agent !== undefined
+        if (named && (args.floor === undefined || args.agent === undefined)) throw apiError(400, 'Give floor AND agent together, or session_id.')
+        let hit: { floor: Floor; agent: FloorAgent }
+        if (sidArg !== undefined) {
+          if (typeof sidArg !== 'string' || !sidArg) throw apiError(400, 'session_id is the chat\'s session id, from app_chats.')
+          const bySid = bySession(sidArg)
+          if (!bySid) throw apiError(404, `No chat has the session id ${sidArg}.`)
+          if (named) {
+            // rights on the chat first: a mismatch answer must not name chats the caller may not see
+            access.needFloor(me, bySid.floor, 'manage', toolWhere)
+            access.needChat(me, bySid.agent, 'owner', toolWhere)
+            const byName = findAgent(args.floor, args.agent)
+            access.needFloor(me, byName.floor, 'manage', toolWhere)
+            access.needChat(me, byName.agent, 'owner', toolWhere)
+            if (byName.agent.id !== bySid.agent.id || byName.floor.id !== bySid.floor.id) throw apiError(409, `session_id is ${bySid.agent.name} on ${bySid.floor.name}, but floor and agent name ${byName.agent.name} on ${byName.floor.name}. Give one of them, or the same chat twice. Nothing was changed.`)
+          }
+          hit = bySid
+        } else {
+          if (!named) throw apiError(400, 'Give session_id, or floor and agent.')
+          hit = findAgent(args.floor, args.agent)
+        }
+        const { floor: f, agent: a } = hit
+        return (await setEngineOf(f, a, args, { caller: me, where: toolWhere, who: agent.name, ownAgentId: agent.id, ownSid: sid })).text
+      }
       case 'app_stop_chat': {
         if (args.sessionId === sid) throw apiError(400, "That's your own chat")
         const at=typeof args.sessionId==='string'?bySession(args.sessionId):null
@@ -10215,16 +10249,117 @@ export function createAgentic(o: AgenticOptions): Agentic {
   /** F-067: pauses between the commands typed into one chat, so claude has taken the first before the next arrives. */
   const TUNE_GAP_MS = o.tuneGapMs ?? 800
 
+  /** F-455: the session of the chat that sent this request when it came with a chat's key (such a chat is never switched from inside itself); undefined for a page. */
+  const ownSidOf = (r: MountRequest): string | undefined => {
+    const key = r.headers['x-sad-chat-key']
+    return typeof key === 'string' && key ? chats.byKey(key)?.sessionId : undefined
+  }
+
+  /**
+   * F-455: the one place an agent's engine, model, effort and Codex service tier are set for the owner: the agent_set_engine tool, the page's one-click 'Switch to GPT-6.2 Sol' and its whole-floor button all call it,
+   * so they can never differ. `c` says who asks (the guards that need a caller: the owner's rights, and the caller's own chat, which is never changed from inside itself).
+   */
+  async function setEngineOf(f: Floor, a: FloorAgent, args: Record<string, unknown>, c: { caller: Caller; where: string; who: string; ownAgentId?: string; ownSid?: string }): Promise<{ text: string; changed: boolean; kind: 'switched' | 'saved' | 'already' | 'report' | 'check' }> {
+    access.needFloor(c.caller, f, 'manage', c.where)
+    access.needChat(c.caller, a, 'owner', c.where)
+    const current = engineFor(a)
+    const shown = (x: FloorAgent) => (engineFor(x) === 'codex'
+      ? `Codex, model ${x.codexModel || 'the one Codex chooses'}, effort ${x.codexEffort || 'the one Codex chooses'}, service tier ${x.codexServiceTier || 'the one Codex chooses'}`
+      : `${engineFor(x) === 'claude' ? 'Claude' : engineFor(x)}, model ${x.model || 'the default'}, effort ${x.effort || 'the default'}`)
+    const w = a.sessionId ? whereAll()[a.sessionId] : undefined
+    // Held guard (as agent_set_home has it): a chat that runs on a PC that is off the link right now is not in whereAll(), but the Server still HOLDS it for that PC; changing it could touch a session that is running there.
+    const leased = a.sessionId ? held.get(a.sessionId) : undefined
+    const heldElsewhere = !!(a.sessionId && leased?.holder && leased.holder !== self().id)
+    const chatState = !a.sessionId ? 'no conversation yet' : heldElsewhere ? `held by ${leased?.holderName ?? leased?.holder} (may be running there)` : !w ? 'has a conversation, chat not running' : `chat running on ${w.name}, ${w.state === 'running' ? 'working' : w.state === 'question' ? 'at a question' : 'waiting'}`
+    const asked = args.engine !== undefined || args.model !== undefined || args.effort !== undefined || args.service_tier !== undefined
+    // Report mode (nothing asked) is a read: it answers for any chat the owner can see, whatever policy keeps it from being changed.
+    const bridge = a.executionProfile === CODEX_IN_CLAUDE_PROFILE ? ' (this agent runs a managed Codex-in-Claude bridge profile: the model and effort above are the Claude settings, not what the bridge runs)' : ''
+    if (!asked) return { text: `${a.name} on ${f.name}: ${shown(a)}${bridge}; ${chatState}. Nothing was changed.`, changed: false, kind: 'report' }
+    if (isPcControl(f)) throw immutablePcControl()
+    if (f.agents.some(x => isPersonAssistant(x))) throw apiError(409, "A personal Assistant's floor keeps its engine, model and effort: this tool does not change them.")
+    requireLegacyExecution(a, defaultsNow())
+    // A chat the Server holds for a member PC may be running there. A CODEX tune-only (model, effort, tier) is only a stored setting for its next start (tuneCodex types nothing): allowed. A Claude tune (it types /model into the chat) and every engine switch are refused.
+    const codexTuneOnly = current === 'codex' && (args.engine === undefined || args.engine === 'codex')
+    if (heldElsewhere && !codexTuneOnly) throw apiError(409, `${a.name}'s chat is held by ${leased?.holderName ?? leased?.holder}: it is running there, or may be. A change to a Claude chat's model or effort (it is typed into the chat) and an engine switch are refused for a chat that is running on a member PC: stop it there first. Nothing was changed. (A Codex chat's model, effort and tier can be saved: they apply the next time it starts.)`)
+    if (args.engine !== undefined && args.engine !== 'claude' && args.engine !== 'codex') throw apiError(400, "engine is claude or codex (OpenCode is not changed by this tool)")
+    if (current === 'opencode') throw apiError(409, `${a.name} runs OpenCode: this tool does not change an OpenCode agent.`)
+    if (args.confirm !== undefined && typeof args.confirm !== 'boolean') throw apiError(400, 'confirm is true or false')
+    if (args.check_only !== undefined && typeof args.check_only !== 'boolean') throw apiError(400, 'check_only is true or false')
+    const target = (args.engine ?? current) as 'claude' | 'codex'
+    const switching = target !== current
+    // A TUNE-ONLY call (the engine stays) is only a stored setting for the chat's next start: the running / question / own-chat / Orchestrator refusals are for an engine SWITCH, which stops the old session and carries the history.
+    if (switching && keepsAssistantHistory(a)) throw apiError(409, `${a.name} is an Assistant or an Orchestrator: its engine moves with Switch computer, not with this tool.`)
+    let model: string | undefined, effort: string | undefined, tier: string | undefined
+    if (args.model !== undefined) {
+      if (typeof args.model !== 'string') throw apiError(400, 'model is text')
+      model = args.model.trim().slice(0, CODEX_MODEL_MAX + 1)
+      if (target === 'codex' && model.length > CODEX_MODEL_MAX) throw apiError(400, `A Codex model name is at most ${CODEX_MODEL_MAX} characters.`)
+      if (target === 'claude' && !(AGENT_MODELS as readonly string[]).includes(model === 'default' ? '' : model)) throw apiError(400, 'A Claude model is opus, sonnet, haiku, or default')
+      if (model === 'default') model = ''
+    }
+    if (args.effort !== undefined) {
+      if (typeof args.effort !== 'string') throw apiError(400, 'effort is text')
+      effort = args.effort.trim().toLowerCase()
+      if (effort === 'default') effort = ''
+      if (!((target === 'codex' ? CODEX_EFFORTS : AGENT_EFFORTS) as readonly string[]).includes(effort)) throw apiError(400, `effort for ${target === 'codex' ? 'Codex' : 'Claude'} is ${(target === 'codex' ? CODEX_EFFORTS : AGENT_EFFORTS).filter(x => x).join(', ')}, or default`)
+    }
+    if (args.service_tier !== undefined) {
+      if (typeof args.service_tier !== 'string') throw apiError(400, 'service_tier is text')
+      tier = args.service_tier.trim().toLowerCase()
+      if (tier === 'default') tier = ''
+      if (!isCodexServiceTier(tier)) throw apiError(400, 'service_tier is ultrafast, or default for the one Codex chooses: no other tier name is written into Codex\'s settings')
+      if (target !== 'codex' && tier !== '') throw apiError(400, 'A service tier is a Codex setting: choose engine codex with it.')
+    }
+    // An engine switch never cuts a chat that is in the middle of a turn or at a question: its owner asks again when it is waiting (or not running).
+    if (switching && ((c.ownAgentId && a.id === c.ownAgentId) || (a.sessionId && a.sessionId === c.ownSid))) throw apiError(409, "That is your own chat: it is not changed from inside itself.")
+    if (switching && w && (w.state === 'running' || w.state === 'question')) throw apiError(409, `${a.name}'s turn is not over (${w.state === 'question' ? 'it is at a question' : 'it is working'}); try again when it is waiting. Nothing was changed.`)
+    if (switching && a.sessionId && args.confirm !== true) throw apiError(409, `${a.name} has a conversation. ${ENGINE_CHANGE_MESSAGE} Ask again with confirm true to switch it to ${target === 'codex' ? 'Codex' : 'Claude'}. Nothing was changed.`)
+    const plan = `${a.name} on ${f.name} would go from ${shown(a)} to ${target === 'codex' ? 'Codex' : 'Claude'}${model !== undefined ? `, model ${model || 'default'}` : ''}${effort !== undefined ? `, effort ${effort || 'default'}` : ''}${tier !== undefined ? `, service tier ${tier || 'default'}` : ''}`
+    if (args.check_only === true) return { text: `${plan}. Check only: nothing was changed. (${chatState}.)`, changed: false, kind: 'check' }
+    let after: string
+    let tunedNow = false
+    if (switching) {
+      const keys = target === 'codex' ? { codexModel: model ?? a.codexModel ?? '', codexEffort: (effort ?? a.codexEffort ?? '') as CodexEffort, codexServiceTier: tier ?? a.codexServiceTier ?? '' } : { model: (model ?? a.model) as AgentModel, effort: (effort ?? a.effort) as AgentEffort, codexServiceTier: '' }
+      const done = await patchFloor(f.id, { agents: f.agents.map(x => x.id === a.id ? { ...x, engine: target, ...keys } : x),
+        confirmNewConversation: args.confirm === true ? true : undefined,
+        expectedConversation: { agentId: a.id, engine: current, sessionId: a.sessionId, codexThread: a.codexThread ?? null, opencodeSession: null } }, access.ownerOf(c.caller))
+      after = `${a.name} on ${f.name} is now on ${shown(agentOf(done.floor, a.id))}.${a.sessionId ? ' Its conversation was carried over; the original session stays saved.' : ''}`
+    } else {
+      const same = target === 'codex'
+        ? (model === undefined || model === (a.codexModel ?? '')) && (effort === undefined || effort === (a.codexEffort ?? '')) && (tier === undefined || tier === (a.codexServiceTier ?? ''))
+        : (model === undefined || model === (a.model ?? '')) && (effort === undefined || effort === (a.effort ?? ''))
+      if (same) return { text: `${a.name} on ${f.name} already runs ${target === 'codex' ? 'Codex' : 'Claude'}; nothing changed. Stored now: ${shown(a)}.`, changed: false, kind: 'already' }
+      const tuned = await tuneAgent(f.id, a.id, target === 'codex'
+        ? { ...(model !== undefined ? { codexModel: model } : {}), ...(effort !== undefined ? { codexEffort: effort } : {}), ...(tier !== undefined ? { codexServiceTier: tier } : {}) }
+        : { ...(model !== undefined ? { model } : {}), ...(effort !== undefined ? { effort } : {}) }, c.caller, !!((c.ownAgentId && a.id === c.ownAgentId) || (a.sessionId && a.sessionId === c.ownSid)))
+      tunedNow = tuned.applied === 'now'
+      // ONE sentence about when it applies (the tune answer's own words only when it was typed into a waiting chat).
+      const own = (c.ownAgentId && a.id === c.ownAgentId) || (a.sessionId && a.sessionId === c.ownSid)
+      const note = tunedNow ? tuned.detail
+        : own ? 'Stored; applies the next time this chat is started (ask the user to restart it).'
+        : heldElsewhere ? 'Saved on the hub; applies the next time this chat starts on its PC (it may be running there).'
+        : w ? "Saved; applies at this chat's next start. It is running: to apply now, stop it and open it again (app_stop_chat, then app_open_chat)."
+        : "Saved; applies at this chat's next start."
+      after = `${a.name} on ${f.name} is now on ${shown(agentOf(tuned.floor, a.id))}. ${note}`
+    }
+    log?.info(`${c.who} set the engine/model/effort of ${a.name} on ${f.name}`)
+    return { kind: switching ? 'switched' : 'saved', changed: true, text: switching
+      ? (a.sessionId && w
+        ? `${after} The old session was stopped once its history was carried over (a draft typed into it and not sent is not kept); the tool does not start the chat: open it to continue on ${target === 'codex' ? 'Codex' : 'Claude'}.`
+        : `${after} ${a.sessionId ? 'Its chat was not running, so nothing was stopped' : 'It had no conversation yet, so nothing was stopped'}; the tool does not start the chat.`)
+      : `${after} The tool does not start or stop a chat.` }
+  }
+
   /**
    * F-067: changes an agent's model, effort and/or ultracode (kept on the agent: its chat starts with them every time)
    * and, when its chat runs and is waiting for the person, types the commands that change them in that chat now
    * (`/model`, `/effort`, `/effort ultracode`). A chat that is working, or at a question, or stopped, takes
    * them at its next start; the answer says which.
    */
-  async function tuneAgent(floorId: string, agentId: string, raw: unknown, caller?: Caller): Promise<TuneAnswer> {
+  async function tuneAgent(floorId: string, agentId: string, raw: unknown, caller?: Caller, storeOnly = false): Promise<TuneAnswer> {
     requireLegacyExecution(agentOf(floorOf(floorId), agentId), defaultsNow())
     if (!isObject(raw)) throw apiError(400, 'Expected {model?, effort?, ultracode?}')
-    if (raw.codexModel !== undefined || raw.codexEffort !== undefined) return tuneCodex(floorId, agentId, raw, caller)
+    if (raw.codexModel !== undefined || raw.codexEffort !== undefined || raw.codexServiceTier !== undefined) return tuneCodex(floorId, agentId, raw, caller)
     const req: TuneRequest = {}
     if (raw.model !== undefined) {
       if (!(AGENT_MODELS as readonly unknown[]).includes(raw.model)) throw apiError(400, 'model is opus, sonnet, haiku, or "" for the default')
@@ -10263,6 +10398,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
     } else if (req.ultracode !== undefined) commands.push(effUltra ? '/effort ultracode' : '/effort ultracode off')
     const what = [req.model !== undefined && 'model', req.effort !== undefined && 'effort', req.ultracode !== undefined && 'ultracode'].filter(Boolean).join(' and ')
 
+    // F-455: a caller changing ITS OWN chat's setting never has /model or /effort typed into it (storeOnly): kept for its next start.
+    if (storeOnly) return { floor, applied: 'next', detail: `${a.name}'s ${what} is kept; it applies the next time this chat is started.` }
     const w = a.sessionId ? whereAll()[a.sessionId] : undefined
     if (!w || !a.sessionId) return { floor, applied: 'next', detail: `${a.name}'s ${what} is kept; its chat isn't running, so it applies when the chat next starts.` }
     if (w.state === 'running') return { floor, applied: 'next', detail: `${a.name}'s ${what} is kept; its chat is working right now, so it applies at its next start. Change it again once the chat is waiting to apply it at once.` }
@@ -10290,9 +10427,11 @@ export function createAgentic(o: AgenticOptions): Agentic {
     if (engineFor(a) !== 'codex') throw apiError(409, `${a.name} runs Claude: change its model and effort with model and effort, or change its engine first.`)
     if (raw.codexModel !== undefined && typeof raw.codexModel !== 'string') throw apiError(400, 'codexModel is a model name, or "" for the one Codex chooses')
     if (raw.codexEffort !== undefined && !(CODEX_EFFORTS as readonly unknown[]).includes(raw.codexEffort)) throw apiError(400, 'codexEffort is low, medium, high, xhigh, max, or "" for the one Codex chooses')
+    if (raw.codexServiceTier !== undefined && !isCodexServiceTier(raw.codexServiceTier)) throw apiError(400, 'codexServiceTier is a short name like ultrafast (lower case letters, digits, - or _), or "" for the one Codex chooses')
     const codexModel = raw.codexModel !== undefined ? String(raw.codexModel).trim().slice(0, CODEX_MODEL_MAX) : (a.codexModel ?? '')
     const codexEffort = raw.codexEffort !== undefined ? (raw.codexEffort as CodexEffort) : (a.codexEffort ?? '')
-    const floor = floorFor(caller, floors.patch(before.id, { agents: before.agents.map(x => (x.id === a.id ? { ...x, codexModel, codexEffort } : x)) }))
+    const codexServiceTier = raw.codexServiceTier !== undefined ? String(raw.codexServiceTier) : (a.codexServiceTier ?? '')
+    const floor = floorFor(caller, floors.patch(before.id, { agents: before.agents.map(x => (x.id === a.id ? { ...x, codexModel, codexEffort, codexServiceTier } : x)) }))
     const running = !!a.sessionId && !!whereAll()[a.sessionId]
     return {
       floor,
@@ -11137,6 +11276,27 @@ export function createAgentic(o: AgenticOptions): Agentic {
     ['GET', /^\/engine-switch-capabilities$/, () => ({ version: 1, failClosed: true, homePcRouting: true })],
     // F-067: the long-press menu: an agent's model, effort and ultracode, applied now to a chat that waits.
     ['POST', /^\/floors\/([^/]+)\/agents\/([^/]+)\/tune$/, ([id, agentId], r) => tuneAgent(id, agentId, r.body, callerOf(r))],
+    // F-455: the page's one-click 'Switch to GPT-6.2 Sol (extra high, ultra fast)' for one agent, and the same for a whole floor (working chats are skipped and named). Both are setEngineOf, the code the agent_set_engine tool runs.
+    ['POST', /^\/floors\/([^/]+)\/agents\/([^/]+)\/engine-preset$/, async ([id, agentId], r) => {
+      const c = callerOf(r)
+      const out = await setEngineOf(floorOf(id), agentOf(floorOf(id), agentId), { ...SOL_PRESET, confirm: true, ...(isObject(r.body) && r.body.check_only === true ? { check_only: true } : {}) }, { caller: c, where: 'engine preset', who: 'the Agents page', ownSid: ownSidOf(r) })
+      return { text: out.text, changed: out.changed, kind: out.kind, floor: floorOf(id) }
+    }],
+    ['POST', /^\/floors\/([^/]+)\/engine-preset$/, async ([id], r) => {
+      const c = callerOf(r)
+      access.needFloor(c, floorOf(id), 'manage', 'engine preset')
+      const switched: string[] = [], saved: string[] = [], already: string[] = [], skipped: { name: string; why: string }[] = []
+      for (const a of floorOf(id).agents) {
+        try {
+          const f = floorOf(id)
+          const out = await setEngineOf(f, agentOf(f, a.id), { ...SOL_PRESET, confirm: true }, { caller: c, where: 'engine preset', who: 'the Agents page', ownSid: ownSidOf(r) })
+          ;(out.kind === 'switched' ? switched : out.kind === 'saved' ? saved : already).push(a.name)
+        } catch (e) {
+          skipped.push({ name: a.name, why: e instanceof Error ? e.message : String(e) })
+        }
+      }
+      return { switched, saved, already, skipped, floor: floorOf(id) }
+    }],
     // F-076: human-only. Answer a waiting chat's prompt from one place; say something as the person. Never a chat's key (it has no route here).
     // o0c50: ?scope=mine (the default) | all | floor:<id> (shared/question-routing.ts); anything else is refused, never widened.
     ['GET', /^\/approvals$/, (_, r) => {

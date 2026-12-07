@@ -21,7 +21,7 @@ import {
   type ShareFloorAnswer,
   type UnshareFloorAnswer,
 } from '../../shared/agentic.ts'
-import { AGENT_ENGINES, CODEX_EFFORTS, CODEX_MODEL_MAX, ENGINE_CHANGE_CODE, ENGINE_CHANGE_MESSAGE, engineOf, type AgentEngine, type CodexEffort } from '../../shared/codex.ts'
+import { AGENT_ENGINES, CODEX_EFFORTS, CODEX_MODEL_MAX, ENGINE_CHANGE_CODE, ENGINE_CHANGE_MESSAGE, engineOf, isCodexServiceTier, type AgentEngine, type CodexEffort } from '../../shared/codex.ts'
 import { SBSKRRT_ID, SHARE_LEVELS, type ChatOwner, type ChatShare, type ShareLevel } from '../../shared/auth.ts'
 import { cleanTemplate, isTemplateId, templateIdOf, templateName, type AgentTemplate } from '../../shared/agent-template.ts'
 import { apiError } from '../api.ts'
@@ -122,6 +122,7 @@ function hydrateAgent(raw: unknown, index: number): FloorAgent {
     opencodeSession: typeof a.opencodeSession === 'string' && OPENCODE_SESSION_RE.test(a.opencodeSession) ? a.opencodeSession : null,
     codexModel: typeof a.codexModel === 'string' ? a.codexModel.trim().slice(0, CODEX_MODEL_MAX) : '',
     codexEffort: isCodexEffort(a.codexEffort) ? a.codexEffort : '',
+    codexServiceTier: isCodexServiceTier(a.codexServiceTier) ? a.codexServiceTier : '',
     codexThread: typeof a.codexThread === 'string' && THREAD_ID_RE.test(a.codexThread) ? a.codexThread.toLowerCase() : null,
     conversationHistory: conversationHistory(a.conversationHistory),
     skills: strList(a.skills),
@@ -834,7 +835,7 @@ export function createFloorStore(file: string, onChange: () => void = () => {}, 
             else delete a.executionRevision
             if (had.executionProfile !== undefined && (a.engine !== had.engine || a.opencodeProvider !== had.opencodeProvider)) throw executionHttpError('execution-capability-required', 'selection')
             if (executionIdentityOf(had, { engine: defaultEngine() }).profile === 'codex-in-claude-v1'
-              && ['model', 'effort', 'ultracode', 'codexModel', 'codexEffort', 'opencodeModel'].some(k => a[k as keyof FloorAgent] !== had[k as keyof FloorAgent])) throw executionHttpError('bridge-policy-refused', 'selection')
+              && ['model', 'effort', 'ultracode', 'codexModel', 'codexEffort', 'codexServiceTier', 'opencodeModel'].some(k => a[k as keyof FloorAgent] !== had[k as keyof FloorAgent])) throw executionHttpError('bridge-policy-refused', 'selection')
           } else if (a.executionProfile !== undefined || a.executionRevision !== undefined) throw executionHttpError('execution-capability-required', 'selection')
           a.conversationHistory = clone(had?.conversationHistory ?? [])
           a.opencodeSession = had?.opencodeSession ?? null
@@ -999,6 +1000,7 @@ export function createFloorStore(file: string, onChange: () => void = () => {}, 
       if (req.opencodeProvider === 'opencode' && req.opencodeModel && !isOpenCodeFreeModel(req.opencodeModel)) throw apiError(400, 'Choose a verified OpenCode free model')
       if (req.opencodeModel !== undefined && !validOpenCodeModel(req.opencodeModel)) throw apiError(400, 'Invalid OpenCode model')
       if (req.codexEffort !== undefined && !isCodexEffort(req.codexEffort)) throw apiError(400, 'codexEffort is low, medium, high, xhigh, max, or "" for the one Codex chooses')
+      if (req.codexServiceTier !== undefined && !isCodexServiceTier(req.codexServiceTier)) throw apiError(400, 'codexServiceTier is a short name like ultrafast (lower case letters, digits, - or _), or "" for the one Codex chooses')
       const index = floor.agents.length
       // The first agent on an empty floor is its boss, at the boss's desk; the rest go in rows below.
       const desk = index === 0 ? { x: 320, y: 40 } : { x: 80 + ((index - 1) % 4) * 250, y: 240 + Math.floor((index - 1) / 4) * 190 }
@@ -1015,6 +1017,7 @@ export function createFloorStore(file: string, onChange: () => void = () => {}, 
           opencodeModel: req.opencodeModel,
           codexModel: req.codexModel ?? '',
           codexEffort: req.codexEffort ?? '',
+          codexServiceTier: req.codexServiceTier ?? '',
           owner: as,
           ...desk,
         },
@@ -1086,6 +1089,7 @@ export function createFloorStore(file: string, onChange: () => void = () => {}, 
           opencodeModel: src.opencodeModel,
           codexModel: src.codexModel,
           codexEffort: src.codexEffort,
+          codexServiceTier: src.codexServiceTier,
           skills: src.skills,
           mcpServers: src.mcpServers,
           owner: as ?? null,

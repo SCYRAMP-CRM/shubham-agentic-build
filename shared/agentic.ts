@@ -45,8 +45,10 @@ export interface ChatDefaults {
   opencodeModel?: string
   codexModel?: string
   codexEffort?: CodexEffort
+  /** F-455: a Codex chat's service tier ('' = Codex's own), e.g. "ultrafast". */
+  codexServiceTier?: string
 }
-export const NO_DEFAULTS: ChatDefaults = { model: '', effort: '', ultracode: false, engine: '', codexModel: '', codexEffort: '' }
+export const NO_DEFAULTS: ChatDefaults = { model: '', effort: '', ultracode: false, engine: '', codexModel: '', codexEffort: '', codexServiceTier: '' }
 
 /** At most this many agents on one floor (agentic-claude-manager's limit). */
 export const MAX_AGENTS_PER_FLOOR = 24
@@ -137,6 +139,8 @@ export interface FloorAgent {
   opencodeModel?: string
   codexModel?: string
   codexEffort?: CodexEffort
+  /** F-455: a Codex chat's service tier ('' = Codex's own), e.g. "ultrafast". */
+  codexServiceTier?: string
   /**
    * F-134: Codex chooses the id of its own conversation, so it is learnt from the rollout file once the chat has started and kept here ({@link sessionId}
    * is still the app's id of the chat). Set by the agent only, never taken from a page.
@@ -319,6 +323,8 @@ export interface NewAgent {
   opencodeModel?: string
   codexModel?: string
   codexEffort?: CodexEffort
+  /** F-455: a Codex chat's service tier ('' = Codex's own), e.g. "ultrafast". */
+  codexServiceTier?: string
 }
 
 /**
@@ -648,6 +654,8 @@ export interface TuneRequest {
   opencodeModel?: string
   codexModel?: string
   codexEffort?: CodexEffort
+  /** F-455: a Codex chat's service tier ('' = Codex's own), e.g. "ultrafast". */
+  codexServiceTier?: string
 }
 
 /** F-067: what a tune did to a running chat: `now` (typed into it), or `next` (at its next start). */

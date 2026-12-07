@@ -41,6 +41,7 @@ export const PERSON_ASSISTANT_DOORS: readonly PersonDoor[] = [
   door('POST', 'move', 'allow', 'a same-floor reorder is theirs (R1b of o3b2f, own-assistant-access.test.ts); a move onto or off a personal Assistant\'s floor is refused where every list change is (index.ts refuseAssistantFloorChange)'),
   // ---- what is the owner's: refused to the person, whatever Access says
   door('POST', 'tune', 'refuse', 'model, effort, engine, MCP servers and the other settings of the agent: the owner of the app sets them (the staff launch fixes them)'),
+  door('POST', 'engine-preset', 'refuse', 'F-455: the one-click switch of an agent to GPT-6.2 Sol (engine, model, effort, service tier): an engine setting, the owner of the app sets it, as for tune'),
   door('POST', 'run-on', 'refuse', 'where the chat runs: a person\'s own Assistant runs on the Server only. The one case let through is naming the Server itself (a member PC\'s page reaches the Assistant at its home through the Server\'s run-on: index.ts refusePersonDoor), which moves nothing'),
   door('POST', 'session', 'refuse', 'rebinds the conversation to another session id: the Assistant\'s conversation is not the person\'s to swap'),
   door('POST', 'share', 'refuse', 'shares the chat: a personal Assistant is theirs alone'),

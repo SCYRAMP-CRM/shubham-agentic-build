@@ -101,6 +101,27 @@ export const TOOLS: ToolDef[] = [
       "Set the PC an agent's chat lives on (its home) WITHOUT starting the chat: the next time it is opened it starts there, with its conversation (the PC fetches the Server's copy). Refused when the chat is running anywhere (stop it first), for a person's own Assistant, for a Codex or managed chat, and for a PC Control slot. The PC is one the Server knows (online or not), by name or id. A name of exactly the shape \"<old machine> Agent <n>\" follows the move (\"Server Agent 2\" becomes \"Z800 Agent 2\"); refused when that new name is taken on the floor. The owner's chats only; the hub does it.",
     inputSchema: { type: 'object', properties: { ...agentRef, pc: { type: 'string', description: 'The PC, by name or id (app_chats lists the PCs that are online).' } }, required: ['floor', 'agent', 'pc'], additionalProperties: false },
   },
+  // F-455 (Shubham, 7 Dec 2026): the owner's door to an agent's engine, model and effort, hub only.
+  {
+    name: 'agent_set_engine',
+    description:
+      "Look at, tune or switch the engine of ANY chat of any floor on any PC (the owner's tool; name the chat by session_id, from app_chats, or by floor + agent; both given must be the same chat). THREE USES. (1) REPORT: give nothing but the chat: it says the chat's engine, model, effort, service tier and whether it is running, held or has no conversation. It works for any chat the owner can see, even one this tool may not change. (2) TUNE: give model, effort and/or service_tier and no engine (or the engine it already has): a Codex model is free text (gpt-6.2-sol), effort is low, medium, high, xhigh, max or default, service_tier is ultrafast or default; a Claude model is opus, sonnet, haiku or default. This is only a stored setting for the chat's NEXT START: it works on a running chat, a chat at a question, your own chat (stored; applies the next time it is started: ask the user to restart it) and an Orchestrator too; no new conversation is made and the history stays. The answer echoes what is now stored; for a running chat, to apply now, stop it and open it again (app_stop_chat, then app_open_chat). (3) SWITCH: give engine claude or codex (with the model, effort and tier you want): the floor carries the conversation over to the other engine and keeps the original session; a chat that has a conversation needs confirm true. A switch STOPS the old session once its history is carried over (a draft typed into it and not sent is not kept); it is refused for a chat that is working or at a question (try again when it is waiting), your own chat, an Orchestrator or Assistant. A Codex chat running on a member PC (held by it) CAN be tuned: the setting is saved on the hub and applies the next time it starts on its PC. REFUSED for every use except the report: a Claude tune or an engine switch of a chat running on a member PC (stop it there first), a PC Control slot, a person's own Assistant floor, a managed bridge profile, an OpenCode agent. check_only says what would change and changes nothing. The tool does not start or stop a chat. The hub does it.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        session_id: { type: 'string', description: "The chat's session id, from app_chats (instead of floor + agent; both given must be the same chat)." },
+        sessionId: { type: 'string', description: 'The same as session_id (the app_* tools spell it this way); if both are given they must be equal.' },
+        ...agentRef,
+        engine: { type: 'string', enum: ['claude', 'codex'], description: 'The engine to switch to. Leave it out to only tune model, effort or tier.' },
+        model: { type: 'string', description: 'Codex: a model name (free text). Claude: opus, sonnet, haiku or default.' },
+        effort: { type: 'string', description: 'low, medium, high, xhigh, max or default.' },
+        service_tier: { type: 'string', description: 'Codex only: the service tier, a short name such as ultrafast (written to the chat\'s profile as service_tier), or default for the one Codex chooses.' },
+        confirm: { type: 'boolean', description: 'true to switch the engine of an agent that has a conversation.' },
+        check_only: { type: 'boolean', description: 'true to say what would change and change nothing.' },
+      },
+      additionalProperties: false,
+    },
+  },
   {
     name: 'app_stop_chat',
     description: "Stop a running chat (any floor, any PC). Its conversation is kept; opening it again picks it back up. Never your own.",

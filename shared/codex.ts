@@ -20,6 +20,14 @@ export type CodexEffort = (typeof CODEX_EFFORTS)[number]
 /** A Codex model name is free text ('' = Codex's own default); the page offers these as suggestions only. */
 export const CODEX_MODEL_MAX = 80
 
+/** F-455: a Codex service tier ('' = Codex's own), written to a chat's profile as service_tier (Codex 0.169.0: `service_tier = "ultrafast"` in config.toml, or -c 'service_tier="ultrafast"'). Only a safe name shape is kept here: the CLI has the last word on which tiers it accepts. */
+export const CODEX_SERVICE_TIER_RE = /^[a-z0-9_-]{1,24}$/
+/** F-455: what "GPT-6.2 Sol, extra high, ultra fast" means in the tool's words (Shubham, 7 Dec 2026). The model and tier names were read from the Codex CLI's own models list on his PC (codex-cli 0.169.0). */
+export const SOL_PRESET = { engine: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh', service_tier: 'ultrafast' } as const
+/** The tiers written into a Codex profile's config.toml: only names Codex 0.169.0 is known to take ('' = the one Codex chooses). The regex is the outer shape check. */
+export const CODEX_SERVICE_TIERS: readonly string[] = ['', 'ultrafast']
+export const isCodexServiceTier = (v: unknown): v is string => v === '' || (typeof v === 'string' && CODEX_SERVICE_TIER_RE.test(v) && CODEX_SERVICE_TIERS.includes(v))
+
 /** Why Codex can't run (or 'ok'). Also the `code` of a chat that can't start for a Codex reason. */
 export type CodexState =
   | 'ok'

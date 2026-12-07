@@ -335,7 +335,7 @@ export const SERVER_ONLY_TOOLS: readonly { label: string; tools: readonly string
   // F-336 / F-337 (joined with the panel by the Z800 merge): the Shubham Agentic page's task tools and the Shubham Memory page's memory tools are in NEEDS_SERVER too.
   { label: 'Agent tasks and agent memory', tools: ['agent_task_list', 'agent_task_create', 'agent_task_submit', 'agent_task_decide', 'agent_memory_add', 'agent_memory_recall'] },
   // F-444: an agent's name and its home PC are the hub's.
-  { label: 'Agent names and home PCs', tools: ['agent_rename', 'agent_set_home'] },
+  { label: 'Agent names and home PCs', tools: ['agent_rename', 'agent_set_home', 'agent_set_engine'] },
   { label: 'SSH and the Browser', tools: ['ssh_open', 'ssh_read', 'ssh_type', 'ssh_close', 'browser_open', 'browser_read'] },
 ]
 

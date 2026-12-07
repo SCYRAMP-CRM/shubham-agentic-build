@@ -1,7 +1,7 @@
 import { openCodeProvider, openCodeModel, validOpenCodeModel, OPENCODE_PROVIDERS, isOpenCodeFreeModel } from '../../shared/opencode.ts'
 import { readFileSync } from 'node:fs'
 import { AGENT_EFFORTS, AGENT_MODELS, NO_DEFAULTS, type AgentEffort, type AgentModel, type ChatDefaults } from '../../shared/agentic.ts'
-import { AGENT_ENGINES, CODEX_EFFORTS, CODEX_MODEL_MAX, type AgentEngine, type CodexEffort } from '../../shared/codex.ts'
+import { AGENT_ENGINES, CODEX_EFFORTS, CODEX_MODEL_MAX, isCodexServiceTier, type AgentEngine, type CodexEffort } from '../../shared/codex.ts'
 import { apiError } from '../api.ts'
 import { writeAtomic } from '../config.ts'
 
@@ -28,6 +28,7 @@ export function parseDefaults(raw: unknown): ChatDefaults {
     ...(r.opencodeProvider !== undefined || r.opencodeModel !== undefined ? { opencodeProvider: openCodeProvider(r.opencodeProvider), opencodeModel: openCodeModel(r.opencodeModel) } : {}),
     codexModel: codexModelOf(r.codexModel),
     codexEffort: isCodexEffort(r.codexEffort) ? r.codexEffort : '',
+    codexServiceTier: isCodexServiceTier(r.codexServiceTier) ? r.codexServiceTier : '',
   }
 }
 
@@ -54,6 +55,7 @@ export function createDefaultsStore(file: string, onChange?: () => void): Defaul
       if (p.ultracode !== undefined && typeof p.ultracode !== 'boolean') throw apiError(400, 'ultracode is true or false')
       if (p.engine !== undefined && !isEngine(p.engine)) throw apiError(400, 'engine is claude, codex, or "" for Claude')
       if (p.codexEffort !== undefined && !isCodexEffort(p.codexEffort)) throw apiError(400, 'codexEffort is low, medium, high, xhigh, max, or "" for the one Codex chooses')
+      if (p.codexServiceTier !== undefined && !isCodexServiceTier(p.codexServiceTier)) throw apiError(400, 'codexServiceTier is a short name like ultrafast (lower case letters, digits, - or _), or "" for the one Codex chooses')
       if (p.codexModel !== undefined && typeof p.codexModel !== 'string') throw apiError(400, 'codexModel is a model name, or "" for the one Codex chooses')
       if (p.opencodeProvider !== undefined && !(OPENCODE_PROVIDERS as readonly unknown[]).includes(p.opencodeProvider)) throw apiError(400, 'OpenCode provider is openai, anthropic or opencode')
       if (p.opencodeModel !== undefined && !validOpenCodeModel(p.opencodeModel)) throw apiError(400, 'Invalid OpenCode model name')
@@ -68,6 +70,7 @@ export function createDefaultsStore(file: string, onChange?: () => void): Defaul
         engine: p.engine !== undefined ? (p.engine as AgentEngine) : (now.engine ?? ''),
         codexModel: p.codexModel !== undefined ? codexModelOf(p.codexModel) : (now.codexModel ?? ''),
         codexEffort: p.codexEffort !== undefined ? (p.codexEffort as CodexEffort) : (now.codexEffort ?? ''),
+        codexServiceTier: p.codexServiceTier !== undefined ? (p.codexServiceTier as string) : (now.codexServiceTier ?? ''),
       }
       if (next.opencodeProvider === 'opencode' && next.opencodeModel && !isOpenCodeFreeModel(next.opencodeModel)) throw apiError(400, 'Choose a verified OpenCode free model')
       if (
@@ -78,7 +81,8 @@ export function createDefaultsStore(file: string, onChange?: () => void): Defaul
         next.ultracode === now.ultracode &&
         next.engine === (now.engine ?? '') &&
         next.codexModel === (now.codexModel ?? '') &&
-        next.codexEffort === (now.codexEffort ?? '')
+        next.codexEffort === (now.codexEffort ?? '') &&
+        next.codexServiceTier === (now.codexServiceTier ?? '')
       ) {
         return { ...now }
       }

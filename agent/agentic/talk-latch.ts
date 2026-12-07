@@ -116,6 +116,7 @@ export const LATCH_CLASSES: Readonly<Record<string, LatchClass>> = {
   agent_hire: 'refuse',
   agent_rename: 'refuse',
   agent_set_home: 'refuse',
+  agent_set_engine: 'refuse',
   browser_open: 'refuse',
   ssh_open: 'refuse',
   ssh_type: 'refuse',

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { CODEX_SERVICE_TIERS } from '../../shared/codex.ts'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import { writeAtomic } from '../config.ts'
@@ -102,6 +103,8 @@ export interface ProfileSpec {
   /** '' = Codex's own. */
   model?: string
   effort?: string
+  /** F-455: the service tier (service_tier), '' = Codex's own. */
+  serviceTier?: string
   mcp: Record<string, McpServerToml>
   /** F-138: the name of the environment variable that holds an OpenAI API key (CODEX_API_KEY). The interactive Codex ignores that variable and asks to sign in (checked on 0.163.0, 7 Nov 2026), so the
    *  profile names a model provider that reads its key from the variable: the key stays in the chat's environment, in no file. Not set for a ChatGPT login (that one is auth.json). */
@@ -118,6 +121,7 @@ export function profileToml(spec: ProfileSpec): string {
   const top: Record<string, TomlValue> = { developer_instructions: `${chatMarker(spec.sessionId)}\n\n${spec.brief}` }
   if (spec.model) top.model = spec.model
   if (spec.effort) top.model_reasoning_effort = spec.effort
+  if (spec.serviceTier && CODEX_SERVICE_TIERS.includes(spec.serviceTier)) top.service_tier = spec.serviceTier
   const tables: TomlTable[] = []
   if (spec.cwd) {
     const cwd = path.resolve(spec.cwd)

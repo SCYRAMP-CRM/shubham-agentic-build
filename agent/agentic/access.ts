@@ -238,6 +238,9 @@ export const POLICY: readonly [string, RegExp, Rule][] = [
   ['DELETE', /^\/old\/api-key$/, OWNER],
   ['POST', /^\/old\/api-key\/test$/, OWNER],
   ['POST', /^\/floors\/([^/]+)\/agents\/([^/]+)\/tune$/, chat('owner')],
+  // F-455: the Agents page's one-click 'Switch to GPT-6.2 Sol' for one agent and for a whole floor: the owner's only (staff are refused, as for the agent_set_engine tool, which is an owner's tool); the handlers also ask needFloor manage and needChat owner.
+  ['POST', /^\/floors\/([^/]+)\/agents\/([^/]+)\/engine-preset$/, OWNER],
+  ['POST', /^\/floors\/([^/]+)\/engine-preset$/, OWNER],
   // o7e6d (refinement2 line 56): the owner's only, human proof on top (humanTarget in index.ts).
   // Orders o66aa / oa76b / o7e97 (his "1A"): a floor's waiting prompts, and answering or cancelling one, also for the people he chose to decide
   // for that floor. Signed in here; the routes themselves decide who (requireCrmHuman, then listApprovals / humanTarget with decides(), read
