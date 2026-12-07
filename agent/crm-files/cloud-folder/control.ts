@@ -590,6 +590,7 @@ export function createCloudControl(o: CloudControlOptions): CloudControl {
       stale: supported ? stale() : null,
       crash,
       lastPass: h?.lastPass ?? null,
+      ...(h?.passes ? { passes: h.passes } : {}), // F-451 step 0
       errors: h?.errors ?? [],
       notes: h?.notes ?? [],
       // phase 2: files made or changed in the folder go up while it runs

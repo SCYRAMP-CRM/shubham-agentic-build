@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { statfs } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -20,6 +20,7 @@ import { planDisables, usersCut, USERS_WORDS, type UsersCut } from './users-part
 import type { CrmFilesService } from '../service.ts'
 import { isPermanent } from '../spool.ts'
 import { syncReason } from '../sync-log.ts'
+import { createBoundedLog, createPhases, routesWords, type Phases } from '../speed-log.ts'
 
 // F-420 phase 1: the cloud folder's HOST on the agent's main thread, loaded only when the folder is turned on (control.ts imports it lazily). It runs the worker thread (worker.ts: Windows'
 // calls), answers Windows' questions with the CRM files service, and keeps what the status shows. The worker is the crash boundary of the JavaScript side: a worker that ends by itself is
@@ -31,6 +32,10 @@ const CALL_MS = 60_000
 /** How long a stop may take before the worker is ended anyway. */
 const STOP_MS = 20_000
 
+/** F-451 step 0: a pass is "quiet" (not told one by one) when it did nothing, took less than this and asked the CRM for no more than PASS_QUIET_CALLS things; QUIET_SAY quiet passes are told as one line. */
+const PASS_SLOW_MS = 1_000
+const PASS_QUIET_CALLS = 6
+const QUIET_SAY = 30
 /** A pass every minute while the folder is served (the CRM's new, changed, moved and removed files). */
 const PASS_EVERY_MS = 60_000
 /** The page's Keep on this PC pins are looked at this often while the folder is served. */
@@ -194,6 +199,9 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
   let state = readPlaced(statePath)
   let counts: CloudHostStatus['counts'] = { folders: 0, files: 0, cloudOnly: 0, onThisPc: 0, kept: 0, waitingForSize: 0 }
   let lastPass: CloudHostStatus['lastPass'] = null
+  // F-451 step 0: the pass counts (and the passes that did nothing, said in one line now and then, never one line each)
+  const passCounts = { started: 0, finished: 0, failed: 0, quiet: 0 }
+  const quietRun = { n: 0, ms: 0, max: 0, calls: 0 }
   let passing: Promise<void> | null = null
   let timer: ReturnType<typeof setInterval> | null = null
   let pageTimer: ReturnType<typeof setInterval> | null = null
@@ -266,7 +274,10 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
   }
   /** The CRM's whole tree for the folder: syncTree ("This PC's folder"'s, untouched) and the Users folder beside it. */
   async function crmTree(svc: CrmFilesService) {
-    const [tree, users] = await Promise.all([svc.syncTree(askGroups), usersNow(svc)])
+    // F-451 step 3: the pass the minute timer started shares the CRM's list with the keep-tree look; a pass a change in the folder brought (a file changed or made here, a folder list it needs) looks at the CRM as before.
+    const periodic = periodicPass
+    periodicPass = false
+    const [tree, users] = await Promise.all([svc.syncTree(askGroups, periodic ? { periodic: true } : undefined), usersNow(svc)])
     return { placed: layout([...tree, ...users.nodes], 'windows'), users }
   }
 
@@ -276,6 +287,7 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
   }
   // A file only in the CRM, opened by a program: its bytes from the CRM files service (downloads.ts).
   const downloads = createDownloads({
+    speed: createBoundedLog(o.log),
     service: o.service,
     signedIn: o.signedIn,
     send: m => link?.send(m),
@@ -285,6 +297,11 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
     },
     // F-420 fixes (F5): a file changed in the CRM since it was placed was opened: its new version is put in place by a pass soon
     changed: () => schedule(AGAIN_MS),
+    // F-451 step 2: a file (or a folder above it) that the host is bringing as a KEPT file is a kept file's download: it waits behind a person's opens and leaves a place free for them
+    bulk: id => {
+      const it = state.items[id]
+      return !!it && !it.removed && bringingOf(it.rel) !== null
+    },
     freeBytes: async () => {
       const s = await statfs(o.folder)
       return Number(s.bavail) * Number(s.bsize)
@@ -469,11 +486,20 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
     else if (e.type === 'changed') schedule(o.changedPassMs ?? CHANGED_PASS_MS)
   }
 
+  /**
+   * F-451 quiet passes: the text of placed.json as it was last written. A pass that placed nothing new wrote the same file again (476 KB at 3,000 files, about 2 MB at V4's 12,778 entries; every minute, and every
+   * 3 s while a folder is busy): it is not written again while the text is the same and the file is there (a file taken away from under the agent is written back, as it always was). A write that failed is
+   * not remembered, so the next pass tries it again.
+   */
+  let placedText: string | null = null
   function remember(next: PlaceState) {
     state = next
     index()
     try {
-      writeAtomic(statePath, JSON.stringify(next))
+      const text = JSON.stringify(next)
+      if (text === placedText && existsSync(statePath)) return
+      writeAtomic(statePath, text)
+      placedText = text
     } catch (e) {
       o.log?.warn(`cloud folder: what it placed could not be kept (${errText(e)})`)
     }
@@ -497,8 +523,55 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
     return look
   }
 
-  /** One pass: this PC's own changes go up (up.ts, up-run.ts: phase 2), then the CRM's tree is made into placeholders (plan.ts: phase 1). One at a time; one asked for while one runs follows it. */
+  /**
+   * F-451 step 0: a pass, counted and timed: how long each part took, the CRM calls it made by route, and ONE log line when the pass was not a quiet one (it changed something, failed, stopped early, took a second
+   * or more, or asked the CRM for more than a few things); quiet passes are counted and said in one line every QUIET_SAY passes and before the next line of a pass that was not. No file name or id in any line.
+   */
   async function doPass(): Promise<void> {
+    const svc = o.service()
+    if (!link || !running || !svc) return
+    const tally = svc.callTally?.()
+    const before = tally?.counts() ?? {}
+    const ph = createPhases()
+    const was = lastPass
+    const no = ++passCounts.started
+    let failed = false
+    try {
+      await doPassWork(ph)
+    } catch (e) {
+      failed = true
+      throw e
+    } finally {
+      ph.mark('rest')
+      const calls = tally ? tally.since(before) : {}
+      const callN = Object.values(calls).reduce((a, b) => a + b, 0)
+      const ms = ph.total()
+      const finished = lastPass !== was && lastPass !== null
+      if (finished && lastPass) lastPass = { ...lastPass, phases: ph.out, crmCalls: calls }
+      if (failed) passCounts.failed++
+      else passCounts.finished++
+      const did = finished && lastPass ? lastPass.created + lastPass.updated + lastPass.moved + lastPass.removed + lastPass.failed + (lastPass.sent ?? 0) + (lastPass.movedHere ?? 0) + (lastPass.keptBeside ?? 0) + (lastPass.putBack ?? 0) + (lastPass.sendFailed ?? 0) : 0
+      const quiet = finished && !failed && did === 0 && ms < PASS_SLOW_MS && callN <= PASS_QUIET_CALLS
+      if (quiet) {
+        passCounts.quiet++
+        quietRun.n++
+        quietRun.ms += ms
+        quietRun.max = Math.max(quietRun.max, ms)
+        quietRun.calls += callN
+      }
+      if (quietRun.n > 0 && (!quiet || quietRun.n >= QUIET_SAY)) {
+        o.log?.info(`cloud folder: ${quietRun.n} quiet pass(es): ${Math.round(quietRun.ms / quietRun.n)} ms on average, ${quietRun.max} ms at most, ${quietRun.calls} CRM call(s) in all`)
+        quietRun.n = quietRun.ms = quietRun.max = quietRun.calls = 0
+      }
+      if (!quiet) {
+        const l = finished && lastPass ? lastPass : null
+        const what = failed ? 'FAILED' : l ? `created ${l.created}, updated ${l.updated}, moved ${l.moved}, removed ${l.removed}, failed ${l.failed}, sent ${l.sent ?? 0}` : 'stopped early (signed out, or the CRM list could not be read)'
+        o.log?.info(`cloud folder: pass ${no} ${ms} ms (${Object.entries(ph.out).map(([k, v]) => `${k} ${v}`).join(', ')}); CRM calls ${callN}${callN ? ` (${routesWords(calls)})` : ''}; ${what}`)
+      }
+    }
+  }
+
+  async function doPassWork(ph: Phases): Promise<void> {
     const l = link
     const svc = o.service()
     if (!l || !running || !svc) return
@@ -507,6 +580,7 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
     up.seen(entries, Date.now())
     noteSeen(entries)
     let look = await lookAt(l, entries)
+    ph.mark('scan')
     if (!o.signedIn()) {
       notes.add(CRM_CLOUD_REASONS.signedOut)
       // what changed here waits for the sign-in (nothing is lost: it stays on this PC)
@@ -532,6 +606,7 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
       recount(entries, up.files())
       return
     }
+    ph.mark('tree')
     notePinned(entries)
     // F-420 fixes (F1): placeholders the agent made whose record was lost (a stop between making them and saving it) are taken back by the CRM id each carries, before anything decides
     // about them (otherwise they would look like the person's files at the CRM's places).
@@ -546,6 +621,7 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
     const ignores = look.ignoreFiles.length ? (await l.call<{ rel: string; text: string }[]>('ignores', { rels: look.ignoreFiles.map(backRel) })).map(x => ({ folder: dirOf(slashRel(x.rel)), text: x.text })) : []
     // F-426: a person folder of Users has all its folders listed (a folder made here may go up there)
     const u = await up.pass({ call: (op, args) => l.call(op, args), svc, root: o.folder, state, entries, look, placed, ignores, groupsListed: new Set([...askGroups, ...users.listed]) })
+    ph.mark('up')
     const wanted = new Set(u.needGroups)
     if (u.needGroups.some(g => !askGroups.has(g)) || u.again) again = true
     askGroups = wanted
@@ -582,6 +658,7 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
     if (deletes.hold.length) stillTimer(STILL_EXTRA_MS + (o.stableMs ?? 10_000))
     if (users.more) again = true
     const { plan, next } = planPass({ placed, state, onDisk, now: Date.now(), hold: users.hold })
+    ph.mark('plan')
     const done = { created: 0, updated: 0, moved: 0, removed: 0, failed: 0 }
     const made: string[] = []
     // F-420 fixes (F1): what this pass has DONE so far, so the record saved is always what is on disk: after each batch of new placeholders (at most every SAVE_EVERY_MS), and in a
@@ -681,6 +758,7 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
     } finally {
       remember(asDone())
     }
+    ph.mark('make')
     // 3. Windows told about what is in step now and was not yet (sent before, open in a program then).
     if (Object.values(state.items).some(it => it.settle)) {
       const at = new Map(entries.map(e => [relKey(e[0]), e]))
@@ -696,6 +774,7 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
     // new placeholders inside a kept folder are kept too; and the page's pins are followed (the first pass applies them all)
     await pinSync.placed(made).catch(pinFail)
     await pinSync.page().catch(pinFail)
+    ph.mark('pins')
     // 4. The icons and the counts, from the folder as it is now.
     let now = await scanNow(l)
     // F-430 part B: what the ignore rules keep out is marked so (Windows' "excluded"; Explorer: Ignored), never shown as syncing or waiting; a rescan follows what was marked
@@ -721,6 +800,7 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
     if (left.length) notes.add(`${left.length} file(s) the CRM no longer lists were on this PC, so they were moved into "${REMOVED_DIR}" at the folder's top (for example "${left[0]}"); they are never sent up again from there.`)
     if (plan.overLimit) notes.add(`The CRM has more than ${MAX_PLACED.toLocaleString('en')} folders and files: ${plan.overLimit} are not in the folder.`)
     if (plan.heldRemovals) notes.add('The CRM\'s list looked incomplete, so nothing was removed from the folder this time.')
+    ph.mark('finish')
     lastPass = { at: new Date().toISOString(), ms: Date.now() - t0, ...done, sent: u.counts.sent, movedHere: u.counts.moved, keptBeside: u.counts.keptBeside, putBack: u.counts.putBack, sendFailed: u.counts.failed }
   }
 
@@ -936,11 +1016,14 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
     }
   }
 
+  /** F-451 step 3: the pass now starting is the minute timer's (see crmTree). */
+  let periodicPass = false
   const pass = (): Promise<void> => {
     passing ??= doPass()
       .catch(e => error('(a pass)', `The folder could not be brought up to date (${errText(e)}). It is tried again.`))
       .finally(() => {
         passing = null
+        periodicPass = false
         // a change seen while it ran, a folder list it needs, the rest of a move: one more pass soon
         if (again && running) {
           again = false
@@ -1002,7 +1085,11 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
         o.log?.info('cloud folder: registered and served')
         // The first pass runs now (in the background: a big CRM list must not hold the start up), then every minute while it is served.
         void pass()
-        timer = setInterval(() => void pass(), o.passEveryMs ?? PASS_EVERY_MS)
+        timer = setInterval(() => {
+          // (a timer that finds a pass running joins it: nothing of it is the timer's own)
+          if (!passing) periodicPass = true
+          void pass()
+        }, o.passEveryMs ?? PASS_EVERY_MS)
         timer.unref?.()
         // a pin made or removed on the page reaches the folder within seconds
         pageTimer = setInterval(() => void pinSync.page().catch(pinFail), o.pageEveryMs ?? PAGE_EVERY_MS)
@@ -1088,6 +1175,7 @@ export function createCloudHost(o: CloudHostOptions): CloudHost {
       counts,
       countsAt,
       lastPass,
+      passes: { ...passCounts },
       errors: errors.slice(0, 20),
       notes: [...upNotes.slice(0, 5), ...notes, ...pinNotes].slice(0, 20),
       pending,

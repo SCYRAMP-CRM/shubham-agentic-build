@@ -149,9 +149,9 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
   const bytes = existsSync(path.join(o.dir, BYTES_CACHE_OFF_FILE)) ? null : createByteCache({ dir: path.join(o.dir, 'crm-cache'), maxBytes: () => bytesCacheMaxBytes(o.dir), log: o.log })
   // F-415: what is syncing now and what has synced (this PC's own; the Sync tab of /drive reads it through GET sync/log, owner only): <state>/crm-sync-log.json.
   const syncLog = createSyncLog({ file: path.join(o.dir, 'crm-sync-log.json'), log: o.log })
-  const service = createCrmFiles({ client, mountDriver: driver, usersFolder, usersFiles: () => usersSetting.get(), spoolDir: path.join(o.dir, 'crm-spool'), syncLog, openFolder: openFolderHere, log: o.log, maxUpload: () => uploadsRef?.maxSize() ?? CRM_FILES_MAX_UPLOAD, downloadVia: downloadViaFile(o.dir), pins: () => pinsRef, marketingFolder: marketingFolderFile(o.dir), bytes, sizesFile: path.join(o.dir, 'crm-sizes.json') })
+  const service = createCrmFiles({ client, mountDriver: driver, usersFolder, usersFiles: () => usersSetting.get(), spoolDir: path.join(o.dir, 'crm-spool'), syncLog, openFolder: openFolderHere, log: o.log, maxUpload: () => uploadsRef?.maxSize() ?? CRM_FILES_MAX_UPLOAD, downloadVia: downloadViaFile(o.dir), pins: () => pinsRef, marketingFolder: marketingFolderFile(o.dir), bytes, sizesFile: path.join(o.dir, 'crm-sizes.json'), metaFile: path.join(o.dir, 'crm-meta.json') })
   serviceRef = service
-  const pins = createPinsHost({ dir: path.join(o.dir, 'crm-pins'), tree: () => service.pinTree(), fetchBytes: (id, start, length) => service.fileBytes(id, start, length), log: o.log })
+  const pins = createPinsHost({ dir: path.join(o.dir, 'crm-pins'), tree: (pinned, opt) => service.pinTree({ pinned, ...(opt?.periodic ? { periodic: true } : {}) }), fetchBytes: (id, start, length) => service.fileBytes(id, start, length), log: o.log })
   pinsRef = pins
   // oa2f8: the waiting folder is a setting (crm-uploads.json beside the default one); it may not be inside the app's own folder (an update replaces it).
   const uploads = createCrmUploads({ dir: path.join(o.dir, 'crm-uploads'), settingsFile: path.join(o.dir, UPLOAD_SETTINGS_FILE), notInside: [o.root], backend: service.uploadBackend, log: o.log })
@@ -221,6 +221,7 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
       await sync.close().catch(() => undefined)
       await uploads.close().catch(() => undefined)
       await pins.close().catch(() => undefined)
+      service.close?.()
       await service.spool?.close().catch(() => undefined)
       await cloudClosing
       syncLog.close()

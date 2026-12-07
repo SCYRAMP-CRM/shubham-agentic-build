@@ -151,6 +151,13 @@ export const POLICY: readonly [string, RegExp, Rule][] = [
   ['POST', /^\/floors\/([^/]+)\/floor-notes$/, OWNER],
   ['PATCH', /^\/floors\/([^/]+)\/floor-notes\/([^/]+)$/, OWNER],
   ['DELETE', /^\/floors\/([^/]+)\/floor-notes\/([^/]+)$/, OWNER],
+  // F-453: a floor's prompts: the list and what a person does with one. The first owner's page only (the handlers also ask humanOnly and firstOwnerOnly).
+  ['GET', /^\/floors\/([^/]+)\/prompts$/, OWNER],
+  ['POST', /^\/floors\/([^/]+)\/prompts\/import-preview$/, OWNER],
+  ['POST', /^\/floors\/([^/]+)\/prompts\/import$/, OWNER],
+  ['POST', /^\/floors\/([^/]+)\/prompts\/([^/]+)\/done$/, OWNER],
+  ['POST', /^\/floors\/([^/]+)\/prompts\/([^/]+)\/reopen$/, OWNER],
+  ['DELETE', /^\/floors\/([^/]+)\/prompts\/([^/]+)$/, OWNER],
   // F-343: a goal added by hand in the goals curtain (the owner's page only; the route asks for a signed-in human and the first owner by id before it touches the CRM).
   ['POST', /^\/floors\/([^/]+)\/goals$/, OWNER],
   // F-344b: a goal changed by hand (the Edit goal form) and a goal's history read (the History modal): the owner's page only; the routes ask for a signed-in human and the first owner by id before the CRM is touched.

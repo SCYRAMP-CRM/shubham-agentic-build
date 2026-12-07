@@ -89,6 +89,8 @@ export interface CloudHostStatus {
   registry: CrmCloudStatus['registry']
   counts: CrmCloudStatus['counts']
   lastPass: CrmCloudStatus['lastPass']
+  /** F-451 step 0: the pass counts (optional: a host made without it says none). */
+  passes?: CrmCloudStatus['passes']
   errors: CrmCloudStatus['errors']
   notes: string[]
   // F-420 phase 2:

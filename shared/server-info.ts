@@ -330,6 +330,8 @@ export const SERVER_ONLY_TOOLS: readonly { label: string; tools: readonly string
     tools: ['crm_whoami', 'crm_members', 'crm_goals', 'crm_goal_add', 'crm_goal_update', 'crm_scopes', 'crm_board', 'crm_catalog', 'crm_query', 'crm_write', 'crm_files', 'show_crm_file'],
   },
   { label: 'Goal progress and waiting', tools: ['goal_progress', 'goal_wait'] },
+  // F-453: the two floor tools an agent has about the Prompts tab and the Floor notes tab (a status line on a prompt of its own chat; one marked note on its own floor): the Server keeps both lists.
+  { label: 'Prompt status and floor notes', tools: ['prompt_status', 'floor_note_add'] },
   // F-336 / F-337 (joined with the panel by the Z800 merge): the Shubham Agentic page's task tools and the Shubham Memory page's memory tools are in NEEDS_SERVER too.
   { label: 'Agent tasks and agent memory', tools: ['agent_task_list', 'agent_task_create', 'agent_task_submit', 'agent_task_decide', 'agent_memory_add', 'agent_memory_recall'] },
   // F-444: an agent's name and its home PC are the hub's.

@@ -1,1 +1,0 @@
-import{i as e}from"./navigation-CPXxtLEH.js";function t(){e(`/wpages`)}export{t as default};

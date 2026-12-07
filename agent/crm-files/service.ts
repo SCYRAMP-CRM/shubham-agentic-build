@@ -35,6 +35,8 @@ import { writeAtomic } from '../config.ts'
 import type { CrmPinMark, CrmUsersFiles } from '../../shared/crm-files.ts'
 import type { CrmSyncVia } from '../../shared/crm-sync.ts'
 import { createUsersSpace, USERS_REFUSALS, type UsersTree, type UsersTreeOptions } from './users-space.ts'
+import { createBoundedLog, createCallTally, readWithStages, stage, type CallTally } from './speed-log.ts'
+import { createMetaStore } from './meta-copy.ts'
 
 // F-126: the CRM's files as a tree, for the page, for the Linux mount (in process) and for the Windows host's bridge. The CRM's own RECORDS decide what is a file and where it is
 // (files, file_groups, file_versions), not the Google Drive folders. The tree is the one the old agentic-claude-manager drive built:
@@ -165,12 +167,26 @@ export interface CrmFilesOptions {
    * unknown are also learned in the background after each listing of the CRM. Left out (tests): kept in memory only, learned only for the folder being listed, as before.
    */
   sizesFile?: string
+  /**
+   * F-451 step 1: where the copy of the CRM's list (the files and projects, the folder lists, what is known of the person's rights) is kept between runs (meta-copy.ts), so a start and an open have
+   * something to go on while the fresh list is fetched behind. Left out (tests, older callers): nothing is kept, everything behaves exactly as before.
+   */
+  metaFile?: string
+  /** Tests: how long after a list the copy is written (ms; 2000 left out). */
+  metaDelayMs?: number
 }
 
 /** o4fb7: a file bigger than this is not kept in the bytes cache (bytes). */
 export const BYTES_CACHE_MAX_FILE = 1024 * 1024 * 1024
 /** o4fb7: how old a listing of the CRM may be and still be answered at once while a fresh one is fetched (ms). */
-const STALE_MS = 5 * 60_000
+export const STALE_MS = 5 * 60_000
+/**
+ * F-451 step 3: the folder's own pass and the keep-tree look, when they run on their own timer (a minute apart each), asked for the whole list of the CRM (3 calls, ~7,900 rows) one after the other: each found the
+ * one the other had fetched a few seconds before older than the 10 s of `ttl`, used it, and fetched ANOTHER behind it (2 fetches a minute for the 2 of them, 3 calls each). A timer-driven pass now fetches behind only
+ * when the list this run has is this old or older, so the two share one fetch a minute. The list is still this run's own from the CRM (never the copy on the disk), never older than STALE_MS, and a pass that finds
+ * none (a start, a change made here) waits for the CRM's, as before. What a person looks at, an open, a search and every read tied to the CRM's yes do not use this: they keep their 10 s.
+ */
+export const PASS_SHARE_MS = 45_000
 /**
  * F-372 (26 Nov 2026, the retry-storm audit): after a listing of the CRM FAILED (a 500, a 502, a timeout, one route's 503 that starts no wait) the CRM is not asked for another listing for this long, the first time; each further
  * failure in a row waits the next step, and the last repeats. Before this nothing remembered a failure, so every reader (the conversation copies every 5 s for each chat with something to send, the pins and the local sync every minute,
@@ -268,6 +284,17 @@ export const DOWNLOAD_WORDS = {
   notShown: 'The CRM does not show this file to this account (it may have been removed), so it is not read.',
 } as const
 
+/**
+ * F-451 (Lead, 7 Dec 2026): the errors that say GOOGLE stopped giving the bytes (the body broke again and again: DOWNLOAD_WORDS.broke). It is no answer of the CRM, so after the CRM's yes for the file a copy kept on this PC
+ * may answer (fileBytes). Each is tagged as it is made, so nothing else (a refusal, Google's "harmful", its scan or web page, the CRM's own errors) can pass for one.
+ */
+const GOOGLE_BROKE = new WeakSet<object>()
+const googleBroke = (): CrmFilesError => {
+  const e = new CrmFilesError(502, 'failed', DOWNLOAD_WORDS.broke)
+  GOOGLE_BROKE.add(e)
+  return e
+}
+
 /** o813f: Google's "can't scan this file for viruses" page, as the public link sends it in place of a file over 100 MB. */
 const SCAN_NOTICE = /<title>[^<]*virus scan warning[^<]*<\/title>|can(?:'|&#39;|’)t scan this file for viruses/i
 
@@ -344,6 +371,10 @@ export interface CrmFilesService {
    * Drive is asked of Google's Drive API once the CRM has said yes for it; anything else of the CRM (a CRM that ignores the range is read and cut).
    */
   fileBytes(id: string, start: number, length: number): Promise<Buffer>
+  /** F-451 step 1: a file's size and time as the CRM's list has them (no folder list, no upload check): what the cloud folder's download compares with the placeholder before each part. Optional: a service without it is asked node(). */
+  fileMeta?(id: string): Promise<{ size?: number; modifiedAt?: string }>
+  /** F-451 step 0: the count of this service's CRM calls by route (the cloud folder's pass log says the calls one pass made). Left out by a service made without it. */
+  callTally?(): CallTally
   versions(id: string): Promise<CrmVersion[]>
   /** P1: files and projects whose name holds `q` (2 characters at least), at most `limit` (200). */
   search(q: string, limit: number): Promise<CrmSearch>
@@ -362,14 +393,21 @@ export interface CrmFilesService {
   lostAccess: { list(): RemovedProject[]; dismiss(id: string): boolean } | null
   /** ocbbf: "Keep on this PC" (null when this agent keeps none). */
   readonly keep: PinsHost | null
-  /** ocbbf: the whole accessible tree for the copies: every folder (projects, groups, Uncategorised) and every file, with its version and size. */
-  pinTree(): Promise<PinItem[]>
+  /**
+   * ocbbf: the whole accessible tree for the copies: every folder (projects, groups, Uncategorised) and every file, with its version and size.
+   * F-451 step 1b: `pinned` (the ids of what is kept: "proj:<id>", "grp:<id>:<id>", "file:<id>", ...) says which projects' folder lists are needed: only a project with a kept folder in it is asked
+   * (at most 8 at once, a list of the last 10 minutes is used at once and renewed behind); every project is still listed as a folder and every file with its project, which is all the copies need of the others.
+   * Without `pinned` every project's folders are asked (as before, but 8 at once).
+   */
+  pinTree(opt?: { pinned?: readonly string[]; /** F-451 step 3: the look on its own timer (see PASS_SHARE_MS); a look a person asked for (a pin) does not say so. */ periodic?: boolean }): Promise<PinItem[]>
+  /** F-451 LOW-3: writes the last debounced copy of the CRM's list now (the module's close calls it, so a stop within 2 s of a list does not lose it). */
+  close?(): void
   /**
    * oe86a: the whole drive as this PC's synced folder lays it out (local-sync.ts): the top folders (the categories, "Marketing Projects", "projects", Uncategorised), every project, and every
    * file with its version token, with the rights the drive gives each. A project's groups are asked of the CRM only when one of its files sits in a group, or `needGroups` names it (a folder made
    * on the PC to match): not one request per project. No sizes are probed (a file's size, when the CRM has none, is learned by its download).
    */
-  syncTree(needGroups?: ReadonlySet<string>): Promise<SyncNode[]>
+  syncTree(needGroups?: ReadonlySet<string>, opt?: { /** F-451 step 3: the folder's pass on its own timer shares the list with the keep-tree look (PASS_SHARE_MS); a pass a change in the folder brought does not say so. */ periodic?: boolean }): Promise<SyncNode[]>
   /**
    * F-426: the Users folder for the cloud folder (CRM Files in Explorer's left pane) ONLY, apart from syncTree (which "This PC's folder" reads and which carries no Users: his F-408 decision):
    * every person folder the caller may see and all of each person's space, each file with its size (the CRM's, or one learned from Google Drive) and its version token. The caller's own space
@@ -408,6 +446,29 @@ export type UsersCloudTree = Omit<UsersTree, 'items'> & { nodes: SyncNode[] }
 /** oe86a: how old a project's folder list may be for the synced folder's listing (the drive's own listings keep their 60 s). */
 const SYNC_GROUPS_MAX_AGE_MS = 5 * 60_000
 
+/**
+ * F-451 step 1b: `fn` over `items`, at most `limit` at once, the results in the order of `items`. When one fails nothing new is started, the ones running are waited for (nothing is left running behind the
+ * caller's back) and the first failure is thrown.
+ */
+async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length)
+  let next = 0
+  let failure: { e: unknown } | null = null
+  const worker = async () => {
+    while (!failure && next < items.length) {
+      const i = next++
+      try {
+        out[i] = await fn(items[i], i)
+      } catch (e) {
+        failure ??= { e }
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker))
+  if (failure) throw (failure as { e: unknown }).e
+  return out
+}
+
 // ---- what the CRM sends -------------------------------------------------------------------------------------------------
 
 interface RawFile {
@@ -441,6 +502,12 @@ interface RawGroup {
   createdAt: string | null
 }
 
+/**
+ * F-451 step 1: what a reader may have when the CRM's own list is not at hand. 'any': a list of ANY age (an open or a read: this run's, or the copy from the disk). 'start': only the copy from the disk, and only
+ * while this run has fetched no list at all (what a person looks at: a start is never dead; a list this run fetched keeps its old rules: served up to 5 minutes old, then the CRM's word or its failure).
+ */
+type CopyOk = 'any' | 'start'
+
 interface Snapshot {
   at: number
   files: RawFile[]
@@ -454,6 +521,57 @@ const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFi
 const iso = (v: unknown): string | null => {
   const s = text(v)
   return s && Number.isFinite(Date.parse(s)) ? new Date(s).toISOString() : null
+}
+
+/** F-451 step 1: the copy read from the disk, checked piece by piece: a damaged or hand-edited file is not trusted (what does not look right is left out; a body that is not this shape is no copy). */
+function copyFromDisk(file: { at: number; body: unknown }, nowMs: number): { user: string; org: string | null; snapshot: Snapshot; groups: Map<string, RawGroup[]> } | null {
+  const b = file.body
+  if (!isObject(b) || !text(b.user) || !Array.isArray(b.projects) || !Array.isArray(b.files)) return null
+  const projects = new Map<string, RawProject>()
+  for (const e of b.projects) {
+    if (!isObject(e)) continue
+    const id = text(e.id)
+    const name = text(e.name)
+    // (What a copy says of writing is never used: a listing served from it says no write, F-451 LOW-1, service.ts isLean.)
+    if (id && name) projects.set(id, { id, name, marketing: e.marketing === true, writable: e.writable === true, createdAt: iso(e.createdAt) })
+  }
+  const files: RawFile[] = []
+  for (const f of b.files) {
+    if (!isObject(f)) continue
+    const id = text(f.id)
+    if (!id) continue
+    files.push({
+      id,
+      fileName: text(f.fileName) || id,
+      fileKey: text(f.fileKey),
+      fileUrl: text(f.fileUrl),
+      fileType: text(f.fileType) || null,
+      fileSize: num(f.fileSize),
+      folder: text(f.folder).trim() || 'Files',
+      groupId: text(f.groupId) || null,
+      source: text(f.source),
+      createdAt: iso(f.createdAt),
+      updatedAt: iso(f.updatedAt),
+      versions: num(f.versions),
+    })
+  }
+  const groups = new Map<string, RawGroup[]>()
+  if (isObject(b.groups)) {
+    for (const [pid, arr] of Object.entries(b.groups)) {
+      if (!Array.isArray(arr)) continue
+      const list: RawGroup[] = []
+      for (const e of arr) {
+        if (!isObject(e)) continue
+        const id = text(e.id)
+        const name = text(e.name)
+        if (id && name) list.push({ id, name, parentId: text(e.parentId) || null, createdAt: iso(e.createdAt) })
+      }
+      groups.set(pid, list)
+    }
+  }
+  const org = text(b.org) || null
+  // A time of the list in the future (a hand-edited or wrongly dated file) would keep the copy young for ever, and a young list skips the CRM's yes for bytes kept on this PC: it is taken as now (F-451 LOW-2).
+  return { user: text(b.user), org, snapshot: { at: Math.min(file.at, nowMs), files, projects, org }, groups }
 }
 
 const NO: CrmRights = { open: true, upload: false, mkdir: false, rename: false, move: false, version: false }
@@ -485,7 +603,10 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
   const removedIndex = o.spoolDir ? createRemovedIndex({ file: path.join(path.dirname(o.spoolDir), 'crm-removed-projects.json'), now, log: o.log }) : null
   const driveApi = o.driveApi ?? 'https://www.googleapis.com/drive/v3'
   const driveUpload = o.driveUpload ?? 'https://www.googleapis.com/upload/drive/v3'
-  const client = o.client
+  // F-451 step 0: every CRM call of this service is counted by route (and a minute that held a lot of them says so in the log); the stage lines of reads and of the CRM's list go through the same bounded log.
+  const speedLog = createBoundedLog(o.log, { now })
+  const tally = createCallTally({ now, log: speedLog })
+  const client = tally.wrap(o.client)
 
   const noMount: MountDriver = {
     status: async () => noDriveStatus(),
@@ -556,6 +677,47 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
   let upload: { ok: boolean | null; at: number } = { ok: null, at: 0 }
   const groupCache = new Map<string, { at: number; groups: RawGroup[] }>()
 
+  // ---- F-451 step 1: the copy of the CRM's list kept on disk (meta-copy.ts) ----------------------------------------------------------------------------------
+  // `snap` stays what it always was: an answer of the CRM, fetched by this run. The copy is a SEPARATE thing, read from the disk at the start, and only the read and display paths use it (an open, a listing the
+  // person looks at) when no list of the CRM is at hand yet; never the cloud folder's passes, the keep tree, the uploads, nor anything after a change made here (they need the CRM's own word: a pass that
+  // removed placeholders because an older list lacks them would be wrong). A copy of another account, or of nobody, is never used.
+  const meta = o.metaFile ? createMetaStore({ file: o.metaFile, now, log: o.log, delayMs: o.metaDelayMs, note: m => speedLog.note(m) }) : null
+  let diskCopy: { user: string; org: string | null; snapshot: Snapshot; groups: Map<string, RawGroup[]> } | null = null
+  const diskLoaded: Promise<void> | null = meta
+    ? meta
+        .read()
+        .then(file => {
+          diskCopy = file ? copyFromDisk(file, now()) : null
+          if (diskCopy) speedLog.note(`crm copy: read from the disk (${diskCopy.snapshot.files.length} files in ${diskCopy.snapshot.projects.size} projects, listed ${Math.round((now() - diskCopy.snapshot.at) / 60_000)} min ago)`)
+        })
+        // F-451 LOW-3: a copy that cannot be read or used is no copy (a start is never held up or failed by it); the readers wait on this promise, so it must never reject.
+        .catch((e: unknown) => {
+          diskCopy = null
+          o.log?.warn(`crm files: the copy of the CRM's list could not be used (${e instanceof Error ? e.message : String(e)})`)
+        })
+    : null
+  /** The copy for the account that is signed in now, or null. */
+  const copyNow = (): { snapshot: Snapshot; groups: Map<string, RawGroup[]> } | null => {
+    if (!diskCopy) return null
+    const who = whoIsIn()
+    return who !== 'out' && diskCopy.user === who ? diskCopy : null
+  }
+  /** What is kept of the last list, when the next one is fetched or a folder list comes: written soon, once, if it changed (meta-copy.ts). */
+  function saveCopy() {
+    meta?.save(() => {
+      const who = whoIsIn()
+      if (!snap || who === 'out') return null
+      const groups: Record<string, RawGroup[]> = {}
+      // Sorted by id: the CRM may give its rows in another order next time, and that is not a change (meta-copy.ts writes only what changed).
+      const byId = (a: { id: string }, b: { id: string }) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+      for (const pid of [...groupCache.keys()].sort()) groups[pid] = [...groupCache.get(pid)!.groups].sort(byId)
+      return {
+        at: snap.at,
+        body: { user: who, org: snap.org, projects: [...snap.projects.values()].sort(byId), files: [...snap.files].sort(byId), groups },
+      }
+    })
+  }
+
   /** F-372: no failed listing is remembered: the next reader may ask the CRM for one. */
   function forgetListingFailure() {
     listFailures = 0
@@ -563,8 +725,14 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     listFailure = null
   }
 
+  /** F-451 step 1: after a change made here the copy of an older list is never served again (the next reader waits for the CRM's own list, as before). */
+  function dropCopy() {
+    diskCopy = null
+  }
+
   function invalidate(project?: string) {
     snap = null
+    dropCopy()
     gen++
     // F-372: a change made here means the CRM just answered: a listing may be asked for again at once.
     forgetListingFailure()
@@ -572,44 +740,74 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     else groupCache.clear()
   }
 
-  async function load(): Promise<Snapshot> {
+  /**
+   * The CRM's list, as one reader may have it. `copyOk` (F-451 step 1: an open, a listing the person looks at) lets the reader have a list of ANY age when the CRM's is not at hand: the one this run fetched, or the
+   * copy kept on the disk from the run before (for this account); then the CRM's own list is fetched behind. Nobody else (the folder's passes, the keep tree, the uploads) passes `copyOk`: they get the CRM's list or a
+   * failure, exactly as before.
+   */
+  async function load(opts: { copyOk?: CopyOk; periodic?: boolean } = {}): Promise<Snapshot> {
     if (snap && now() - snap.at < ttl) return snap
-    // F-371: while the app is waiting out a 429 the listing is NOT asked for again, by anyone (this is what asked two or three calls for every reader, hundreds a minute): the last one is served, of any age, or the calm refusal when there is none.
+    const copyOk = opts.copyOk
+    /** A list for a reader that may have one of any age when the CRM's is not at hand: this run's ('any' only), else the copy from the disk. */
+    const anyList = async (): Promise<Snapshot | null> => {
+      if (!copyOk) return null
+      if (snap) return copyOk === 'any' ? snap : null
+      await diskLoaded
+      return copyNow()?.snapshot ?? null
+    }
+    // F-371: while the app is waiting out a 429 the listing is NOT asked for again, by anyone (this is what asked two or three calls for every reader, hundreds a minute): the last one is served, of any age, or
     if (crmCooldown.active()) {
       if (snap) return snap
+      const any = await anyList()
+      if (any) return any
       throw new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmBusy)
     }
-    // F-372: after a listing that failed the CRM is not asked again for a while, by anyone. What readers get is what they got before, minus the calls: a listing not older than STALE_MS is served (as the refresh below
-    // would have served it), anything older says the same failure again at once.
+    // F-372: after a listing that failed the CRM is not asked again for a while, by anyone. What readers get is what they got before, minus the calls: a listing not older than STALE_MS is served (as the refres
+    // would have served it), anything older says the same failure again at once (F-451 step 1: but not to an open or a listing the person looks at, who have a list of any age).
     // The clock was set back (Agent 14): no wait is longer than the last step, so one further off than that is the clock's doing and has ended. A sign-out or a sign-in ends it too.
     if (listRetryAt - now() > LISTING_RETRY_MS[LISTING_RETRY_MS.length - 1] || (listRetryAt > 0 && listFailureFor !== whoIsIn())) forgetListingFailure()
     if (listRetryAt > now()) {
       if (snap && ttl > 0 && now() - snap.at < STALE_MS) return snap
+      const any = await anyList()
+      if (any) return any
       throw listFailure ?? new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown)
     }
     // o4fb7: a listing a little older than `ttl` is answered at once and a fresh one is fetched behind it, so opening a folder never waits for the CRM's lists (0.3-0.7 s
     // each time the 10 s ran out); never one older than STALE_MS. A change made here (invalidate) still waits for the fresh one; ttl 0 (tests) always waits.
     if (snap && ttl > 0 && now() - snap.at < STALE_MS) {
-      void fetchSnapshot().catch(() => undefined)
+      // F-451 step 3: a timer-driven pass (`periodic`) shares the fetch the other one made in the last PASS_SHARE_MS (see there); it is served this list, as it always was in this branch, and fetches behind only after that.
+      if (!(opts.periodic === true && now() - snap.at < PASS_SHARE_MS)) void fetchSnapshot().catch(() => undefined)
       return snap
+    }
+    // F-451 step 1: an open or a listing the person looks at does not wait for the whole list when it has one of any age (an older one of this run, or the copy from the disk at a start): the CRM's own is fetched behind.
+    if (copyOk && ttl > 0) {
+      const any = await anyList()
+      if (any) {
+        void fetchSnapshot().catch(() => undefined)
+        return any
+      }
     }
     return fetchSnapshot()
   }
 
   function fetchSnapshot(): Promise<Snapshot> {
     loading ??= (async () => {
+      const listStart = now()
+      // F-451 step 1: the three calls go out TOGETHER (none needs another's answer: the grant only decides `writable`, applied once all have answered), so the wait is the slowest of them, not their sum (a CRM that
+      // hangs cost 3 x 20 s before). What each answer means is as before, in the same order: a failed grant keeps the last answer (a sign-out stops the list), then the projects, then the files.
+      const settle = <T>(p: Promise<T>) => p.then((v): { ok: true; v: T } => ({ ok: true, v }), (e: unknown): { ok: false; e: unknown } => ({ ok: false, e }))
+      const [grant, projectsAnswer, filesAnswer] = await Promise.all([settle(getJson('org/hierarchy-access/me', 'your access')), settle(getJson('org/projects', 'the projects')), settle(getJson('org/files?all=true', 'the files'))])
       // Who may write at all (the CRM's hierarchy grant); a failed call keeps the last answer rather than turning everything read-only for one slow reply.
       let writeCapable = lastWrite ?? false
-      try {
-        const a = await getJson('org/hierarchy-access/me', 'your access')
+      if (grant.ok) {
+        const a = grant.v
         if (isObject(a)) {
           writeCapable = a.isFullAccess === true || (a.canCreate === true && a.canUpdate === true)
           lastWrite = writeCapable
         }
-      } catch (e) {
-        if (e instanceof CrmFilesError && (e.code === 'crm-signin')) throw e
-      }
-      const pj = await getJson('org/projects', 'the projects')
+      } else if (grant.e instanceof CrmFilesError && grant.e.code === 'crm-signin') throw grant.e
+      if (!projectsAnswer.ok) throw projectsAnswer.e
+      const pj = projectsAnswer.v
       const arr = Array.isArray(pj) ? pj : isObject(pj) && Array.isArray(pj.projects) ? pj.projects : null
       if (!arr) throw new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown)
       const projects = new Map<string, RawProject>()
@@ -622,7 +820,8 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
         const marketing = text(e.projectType ?? e.project_type).trim().toLowerCase() === 'marketing'
         projects.set(id, { id, name, marketing, writable: writeCapable && (at === 'manager' || at === 'hierarchy'), createdAt: iso(e.createdAt) })
       }
-      const fl = await getJson('org/files?all=true', 'the files')
+      if (!filesAnswer.ok) throw filesAnswer.e
+      const fl = filesAnswer.v
       const list = isObject(fl) && Array.isArray(fl.files) ? fl.files : null
       if (!list) throw new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown)
       const files: RawFile[] = []
@@ -653,12 +852,18 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       // S6: a project the CRM used to list and no longer does (twice, 30 s apart) has its access removed; one that is listed again is back, and its refused saves say so.
       for (const pid of removedIndex?.observe([...projects.values()].map(p => ({ id: p.id, name: p.name }))).returned ?? []) spool?.noteProject(pid, 'Access to this project came back. It is kept here and was not sent by itself: press Try again to send it.')
       snap = s
+      // F-451 step 1: the copy of the list is now this one (the folder lists of the copy stay), and is kept on the disk soon.
+      const who = whoIsIn()
+      if (who !== 'out') diskCopy = { user: who, org: s.org, snapshot: s, groups: diskCopy?.user === who ? diskCopy.groups : new Map() }
+      saveCopy()
       gen++
+      speedLog.note(`crm list: ${files.length} files in ${projects.size} projects, 3 calls, ${Math.max(0, now() - listStart)} ms`)
       warmSizes(s)
       return s
     })()
       .then(
         s => {
+          if (listFailures > 0) speedLog.note(`crm list: came back after ${listFailures} failed try(s)`)
           forgetListingFailure()
           return s
         },
@@ -671,6 +876,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
             listFailureFor = whoIsIn()
             listRetryAt = now() + LISTING_RETRY_MS[Math.min(listFailures, LISTING_RETRY_MS.length - 1)]
             listFailures += 1
+            speedLog.note(`crm list: failed (${listFailure.status} ${listFailure.code}), try ${listFailures}; not asked again for ${Math.round((listRetryAt - now()) / 1000)} s (what was listed before is served until then${snap ? '' : ': there is none, so reads fail'})`)
           }
           throw e
         },
@@ -679,9 +885,34 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     return loading
   }
 
-  async function groupsOf(pid: string): Promise<RawGroup[]> {
+  /** F-451 step 1: the folder lists being fetched now (one fetch per project, however many ask). */
+  const groupFetching = new Map<string, Promise<RawGroup[]>>()
+  /**
+   * The folder list of a project. `copyOk` (an open's or a display's reader): one of any age is served at once (this run's, or the one in the copy from the disk) and a fresh one is fetched behind;
+   * nobody else gets a stale one (the folder's passes and the keep tree need the CRM's own word, as before).
+   */
+  async function groupsOf(pid: string, copyOk?: CopyOk): Promise<RawGroup[]> {
     const hit = groupCache.get(pid)
     if (hit && now() - hit.at < 60_000) return hit.groups
+    if (copyOk && ttl > 0) {
+      if (!hit) await diskLoaded
+      const stale = hit ? (copyOk === 'any' ? hit.groups : undefined) : copyNow()?.groups.get(pid)
+      if (stale) {
+        void fetchGroups(pid).catch(() => undefined)
+        return stale
+      }
+    }
+    return fetchGroups(pid)
+  }
+  function fetchGroups(pid: string): Promise<RawGroup[]> {
+    let running = groupFetching.get(pid)
+    if (!running) {
+      running = fetchGroupsNow(pid).finally(() => groupFetching.delete(pid))
+      groupFetching.set(pid, running)
+    }
+    return running
+  }
+  async function fetchGroupsNow(pid: string): Promise<RawGroup[]> {
     const g = await getJson(`org/file-groups?projectId=${encodeURIComponent(pid)}`, 'the folders of this project')
     const arr = Array.isArray(g) ? g : isObject(g) && Array.isArray(g.groups) ? g.groups : null
     if (!arr) throw new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown)
@@ -693,7 +924,27 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       if (id && name) groups.push({ id, name, parentId: text(e.parentId) || null, createdAt: iso(e.createdAt) })
     }
     groupCache.set(pid, { at: now(), groups })
+    saveCopy()
     return groups
+  }
+
+  // F-451 step 1b: the keep tree (pinTree) looked at every project's folders once a minute, 586 calls a minute for 585 projects (proof-calls.mjs). Now only the projects that have something kept in
+  // them are asked, 8 at once, and the answer of the last 5 minutes is used without asking; one of the last 10 minutes is used at once and renewed behind; an older one is waited for.
+  const KEEP_AT_ONCE = 8
+  const KEEP_GROUPS_FRESH_MS = 5 * 60_000
+  const KEEP_GROUPS_MAX_AGE_MS = 10 * 60_000
+  async function groupsForKeep(pid: string): Promise<RawGroup[]> {
+    if (ttl <= 0) return groupsOf(pid) // no caching asked for (tests): as before
+    const hit = groupCache.get(pid)
+    if (hit) {
+      const age = now() - hit.at
+      if (age < KEEP_GROUPS_FRESH_MS) return hit.groups
+      if (age < KEEP_GROUPS_MAX_AGE_MS) {
+        void fetchGroups(pid).catch(() => undefined)
+        return hit.groups
+      }
+    }
+    return fetchGroups(pid)
   }
 
   /** Whether this person may upload at all: the CRM answers 403 to the token request of someone who may not. A failed call keeps the last answer. */
@@ -824,7 +1075,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     sizesSaving = setTimeout(() => {
       sizesSaving = null
       try {
-        writeAtomic(o.sizesFile!, JSON.stringify(Object.fromEntries(driveSizes)))
+        writeAtomic(o.sizesFile!, JSON.stringify(Object.fromEntries(driveSizes)), 0o600)
       } catch (e) {
         o.log?.warn(`crm files: the learned sizes could not be kept (${e instanceof Error ? e.message : String(e)})`)
       }
@@ -839,7 +1090,8 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     warming = true
     void (async () => {
       try {
-        for (const f of todo) await sizeAsk(f)
+        // F-451 step 1b: SIZE_AT_ONCE asks at a time (they were one after the other, though the limit above is 8).
+        await mapLimit(todo, SIZE_AT_ONCE, f => sizeAsk(f))
       } finally {
         warming = false
       }
@@ -1019,15 +1271,25 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
   }
 
   /** ocbbf: the whole accessible tree for the copies (every project, group and Uncategorised as a folder; every file with its version and size). */
-  async function pinTree(): Promise<PinItem[]> {
-    const s = await load()
+  async function pinTree(opt?: { pinned?: readonly string[]; periodic?: boolean }): Promise<PinItem[]> {
+    const s = await load({ periodic: opt?.periodic === true })
     const items: PinItem[] = [{ id: UNCATEGORISED, kind: 'folder', parentId: null, name: 'Uncategorised' }]
+    // The projects whose folders matter: where a project or a group is kept. A kept file or a kept category needs no folder list (the file sits in its project; the project is its own ancestor of record).
+    let need: Set<string> | null = null
+    if (opt?.pinned) {
+      need = new Set<string>()
+      for (const id of opt.pinned) {
+        if (id.startsWith('proj:')) need.add(id.slice('proj:'.length))
+        else if (id.startsWith('grp:')) need.add(id.split(':')[1] ?? '')
+      }
+    }
+    const asked = [...s.projects.values()].filter(p => need === null || need.has(p.id))
+    const lists = await mapLimit(asked, KEEP_AT_ONCE, p => groupsForKeep(p.id))
     const gmap = new Map<string, RawGroup[]>()
+    asked.forEach((p, i) => gmap.set(p.id, lists[i]))
     for (const p of s.projects.values()) {
       items.push({ id: projId(p.id), kind: 'folder', parentId: null, name: p.name })
-      const groups = await groupsOf(p.id)
-      gmap.set(p.id, groups)
-      for (const g of groups) items.push({ id: grpId(p.id, g.id), kind: 'folder', parentId: g.parentId ? grpId(p.id, g.parentId) : projId(p.id), name: g.name })
+      for (const g of gmap.get(p.id) ?? []) items.push({ id: grpId(p.id, g.id), kind: 'folder', parentId: g.parentId ? grpId(p.id, g.parentId) : projId(p.id), name: g.name })
     }
     for (const f of s.files) {
       const size = sizeOf(f)
@@ -1038,8 +1300,8 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
   }
 
   /** oe86a: the drive laid out for the synced folder (see the interface). */
-  async function syncTree(needGroups: ReadonlySet<string> = new Set()): Promise<SyncNode[]> {
-    const s = await load()
+  async function syncTree(needGroups: ReadonlySet<string> = new Set(), opt?: { periodic?: boolean }): Promise<SyncNode[]> {
+    const s = await load({ periodic: opt?.periodic === true })
     const mayUp = [...s.projects.values()].some(p => p.writable) ? await mayUpload() : false
     const out: SyncNode[] = []
     const tags = new Set<string>(['projects'])
@@ -1096,11 +1358,20 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     return { state: t.state, nodes, listed: t.listed, held: t.held, more: t.more }
   }
 
-  async function childrenOf(id: string): Promise<{ node: CrmNode; children: CrmNode[]; path: { id: string; name: string }[] }> {
+  /**
+   * F-451 LOW-1: a listing served from the copy on the disk, or from a list older than STALE_MS (a reader that passed `copyOk`), says NO WRITE: no project writable and no upload, so a create or an upload
+   * (winfsp-crm.ts, the page) is never started on a list the CRM has not vouched for lately. The writes themselves load the CRM's own list (no `copyOk`), as before.
+   */
+  const isLean = (s: Snapshot, copyOk: CopyOk | undefined): boolean => !!copyOk && (s !== snap || now() - s.at >= STALE_MS) // (the age: load() serves a list of this run only up to STALE_MS; kept in case a reader ever gets an older one)
+  const withoutWrite = (s: Snapshot): Snapshot => (![...s.projects.values()].some(p => p.writable) ? s : { ...s, projects: new Map([...s.projects].map(([id, p]) => [id, p.writable ? { ...p, writable: false } : p])) })
+
+  async function childrenOf(id: string, copyOk?: CopyOk): Promise<{ node: CrmNode; children: CrmNode[]; path: { id: string; name: string }[] }> {
     if (id.startsWith('gone:') || id.startsWith('kept:')) return goneChildren(id)
     // F-408: the Users folder and everything in it (users-space.ts); asked of the CRM only where the CRM has the personal spaces.
     if (users.owns(id)) return users.children(id)
-    const s = await load()
+    const fresh = await load({ copyOk })
+    const lean = isLean(fresh, copyOk)
+    const s = lean ? withoutWrite(fresh) : fresh
     const mayUp = s.projects.size > 0 && [...s.projects.values()].some(p => p.writable) ? await mayUpload() : false
     const crumbs: { id: string; name: string }[] = [{ id: 'root', name: ROOT.name }]
 
@@ -1178,7 +1449,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       const gid = kind === 'grp' ? rest[1] : null
       const p = s.projects.get(pid)
       if (!p) throw new CrmFilesError(404, 'notfound', 'That project is not there, or you may not open it.')
-      const groups = await groupsOf(pid)
+      const groups = await groupsOf(pid, copyOk)
       const gmap = new Map([[pid, groups]])
       const here = gid ? groups.find(g => g.id === gid) : undefined
       if (gid && !here) throw new CrmFilesError(404, 'notfound', 'That folder is not there.')
@@ -1204,7 +1475,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     throw new CrmFilesError(404, 'notfound', 'There is no such node.')
   }
 
-  async function findFile(id: string): Promise<{ f: RawFile; node: CrmNode; project: RawProject | null }> {
+  async function findFile(id: string, copyOk?: CopyOk): Promise<{ f: RawFile; node: CrmNode; project: RawProject | null }> {
     // F-408: a personal file is found in its person's space (the same fields, so every reading path serves it).
     if (id.startsWith('ufile:')) {
       const { f, node } = await users.file(id)
@@ -1212,25 +1483,46 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     }
     if (!id.startsWith('file:')) throw new CrmFilesError(404, 'notfound', 'That is not a file.')
     const fid = id.slice(5)
-    const s = await load()
+    const fresh = await load({ copyOk })
+    const lean = isLean(fresh, copyOk)
+    const s = lean ? withoutWrite(fresh) : fresh
     const f = s.files.find(x => x.id === fid)
     if (!f) throw new CrmFilesError(404, 'notfound', 'That file is not there (it may have been removed in the CRM).')
     const pid = pidOf(f)
     const p = f.folder === 'projects' && pid ? (s.projects.get(pid) ?? null) : null
-    const groups = p ? await groupsOf(pid) : []
+    const groups = p ? await groupsOf(pid, copyOk) : []
     const place = placeOf(f, new Map([[pid, groups]]))
     const mayUp = p?.writable ? await mayUpload() : false
     return { f, node: fileNode(f, place.parent, p?.writable === true, mayUp), project: p }
   }
 
-  async function nodeOf(id: string): Promise<CrmNode> {
+  /**
+   * F-451 step 1: the record of a file for a READ (the bytes, its version): the list of any age (this run's, or the copy from the disk) and nothing else: no folder list, no upload check, so an open waits for
+   * no CRM call but the one for that file (the CRM's yes). `old` says the list is older than STALE_MS (an older list can still hold a file the CRM took away since: the yes is then asked before anything kept
+   * on this PC is served).
+   */
+  async function findRaw(id: string): Promise<{ f: RawFile; project: RawProject | null; old: boolean }> {
+    if (id.startsWith('ufile:')) {
+      const { f } = await users.file(id)
+      return { f, project: null, old: false }
+    }
+    if (!id.startsWith('file:')) throw new CrmFilesError(404, 'notfound', 'That is not a file.')
+    const fid = id.slice(5)
+    const s = await load({ copyOk: 'any' })
+    const f = s.files.find(x => x.id === fid)
+    if (!f) throw new CrmFilesError(404, 'notfound', 'That file is not there (it may have been removed in the CRM).')
+    const pid = pidOf(f)
+    return { f, project: f.folder === 'projects' && pid ? (s.projects.get(pid) ?? null) : null, old: now() - s.at >= STALE_MS }
+  }
+
+  async function nodeOf(id: string, copyOk?: CopyOk): Promise<CrmNode> {
     if (id.startsWith('gone:readme:') || id.startsWith('kept:')) {
       const g = goneFile(id)
       if (!g) throw new CrmFilesError(404, 'notfound', 'That file is not there any more.')
       return g.node
     }
-    if (id.startsWith('file:') || id.startsWith('ufile:')) return (await findFile(id)).node
-    return (await childrenOf(id)).node
+    if (id.startsWith('file:') || id.startsWith('ufile:')) return (await findFile(id, copyOk)).node
+    return (await childrenOf(id, copyOk)).node
   }
 
   // ---- the bytes of a new file or version, to Google Drive the way the CRM's own pages do -------------------------------
@@ -1244,8 +1536,9 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
   let token: DriveToken | null = null
   const driveFolders = new Map<string, string>()
 
-  async function driveToken(): Promise<DriveToken> {
-    if (token && token.expiresAt > now() + 60_000) return token
+  /** F-451 step 2: the token being asked for now (one ask, however many need it at the same moment: four downloads and a pass at a start asked five times). */
+  let tokenFetching: Promise<DriveToken> | null = null
+  async function fetchToken(): Promise<DriveToken> {
     const r = await call('GET', 'org/upload/gdrive-token', 'uploads')
     const j: unknown = await r.json().catch(() => null)
     if (!isObject(j) || !text(j.accessToken)) throw new CrmFilesError(502, 'crm-down', 'The CRM gave no Google Drive upload token.')
@@ -1254,6 +1547,31 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     const said = num(j.maxFileSize) ?? num(j.max_file_size) ?? num(j.maxUploadBytes)
     if (said !== null && Number.isSafeInteger(said) && said > 0) tokenLimit = said
     return token
+  }
+  const tokenHeld = () => token !== null && token.expiresAt > now() + 60_000
+  /** The token asked of the CRM (the callers have checked that none is held); one ask however many want it at the same moment. No stage is timed here (see driveToken). */
+  function tokenOnce(): Promise<DriveToken> {
+    tokenFetching ??= fetchToken().finally(() => (tokenFetching = null))
+    return tokenFetching
+  }
+  /** The token for a read about to ask Google. The speed log's 'token' step is the time this read WAITED for it (none when the ask made ahead, beside the yes, has already come). */
+  async function driveToken(): Promise<DriveToken> {
+    if (token && tokenHeld()) return token
+    const running = tokenOnce()
+    return stage('token', () => running)
+  }
+  /**
+   * F-451 step 2: the Drive token is fetched WHILE the CRM's yes for the file is asked, not after it (the two were one after the other: two CRM round trips before Google was asked at all). Only the token goes
+   * early: nothing is asked of Google, and no byte is read, before the yes (crmLetsOpen is still awaited first, in each place that reads). Not asked when a token is held, when the CRM refused this account one a
+   * moment ago (driveMedia's own rule), or when the token may not go to this Drive address; a failure here is not said (the read asks again and says it).
+   */
+  function tokenAhead(): void {
+    if (tokenHeld()) return
+    if (upload.ok === false && now() - upload.at < 60_000) return
+    if (!tokenMayGoTo(`${driveApi}/`)) return
+    tokenOnce().catch((e: unknown) => {
+      if (e instanceof CrmFilesError && e.code === 'forbidden') upload = { ok: false, at: now() }
+    })
   }
 
   /** oa2f8: the limit the CRM's upload token answer said, when it says one. */
@@ -1435,6 +1753,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
   const sourceOf = (f: RawFile) => async (): Promise<{ chunks: AsyncIterable<Buffer>; size: number | null }> => {
     const driveId = apiDriveId(f)
     if (driveId) {
+      tokenAhead()
       await crmLetsOpen(f).catch(e => { throw stamped(e, 'crm-check', f) })
       const viaApi = await driveWhole(driveId, f).catch(e => { throw stamped(e, 'drive-api', f) })
       if (viaApi) return { chunks: viaApi.stream as AsyncIterable<Buffer>, size: viaApi.size }
@@ -1464,7 +1783,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     if (at !== undefined && now() - at < 60_000) return
     let r: Response
     try {
-      r = await client.request('GET', `org/files/${encodeURIComponent(f.id)}/versions`)
+      r = await stage('yes', () => client.request('GET', `org/files/${encodeURIComponent(f.id)}/versions`))
     } catch (e) {
       if ((e as Error)?.name === 'CrmNotSignedIn') throw new CrmFilesError(409, 'crm-signin', CRM_FILES_REASONS.signedOut)
       throw new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown)
@@ -1578,11 +1897,13 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       }
       let res: Response
       try {
-        res = await gfetch(`${driveApi}/files/${encodeURIComponent(driveId)}?alt=media&supportsAllDrives=true`, {
-          // Accept-Encoding identity: the ranges and the length are those of the file itself, never of a compressed form of it (fetch adds it to a Range request by itself).
-          headers: { authorization: `Bearer ${t.accessToken}`, ...(range ? { range: `bytes=${range.from}-${range.to ?? ''}` } : { 'accept-encoding': 'identity' }) },
-          signal,
-        })
+        res = await stage('google', () =>
+          gfetch(`${driveApi}/files/${encodeURIComponent(driveId)}?alt=media&supportsAllDrives=true`, {
+            // Accept-Encoding identity: the ranges and the length are those of the file itself, never of a compressed form of it (fetch adds it to a Range request by itself).
+            headers: { authorization: `Bearer ${t.accessToken}`, ...(range ? { range: `bytes=${range.from}-${range.to ?? ''}` } : { 'accept-encoding': 'identity' }) },
+            signal,
+          }),
+        )
       } catch (e) {
         if (signal?.aborted) throw e
         await pause(300 * (attempt + 1))
@@ -1637,13 +1958,13 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
         } catch (e) {
           if (ctl.signal.aborted) return
           if (e instanceof CrmFilesError) throw e
-          if (++fails > 3) throw new CrmFilesError(502, 'failed', DOWNLOAD_WORDS.broke)
+          if (++fails > 3) throw googleBroke()
         }
         // Go on from byte `got`.
         const next = await driveMedia(driveId, { from: got }, ctl.signal)
         if (next === 'crm' || !next.body || !(next.status === 206 ? rangeStart(next) === got : next.status === 200 && got === 0)) {
           if (next !== 'crm') await next.body?.cancel().catch(() => undefined)
-          throw new CrmFilesError(502, 'failed', DOWNLOAD_WORDS.broke)
+          throw googleBroke()
         }
         body = next.body
       }
@@ -1666,15 +1987,15 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
         if (res.status === 206) {
           if (rangeStart(res) !== start) {
             await res.body.cancel().catch(() => undefined)
-            throw new CrmFilesError(502, 'failed', DOWNLOAD_WORDS.broke)
+            throw googleBroke()
           }
-          const b = Buffer.from(await res.arrayBuffer())
+          const b = Buffer.from(await stage('body', () => res.arrayBuffer()))
           return b.length > length ? b.subarray(0, length) : b
         }
         // 200: the whole file came (the range was not taken): only the slice is kept.
         return await sliceOf(chunksOf(res.body), start, length)
       } catch (e) {
-        if (attempt >= 1) throw e instanceof CrmFilesError ? e : new CrmFilesError(502, 'failed', DOWNLOAD_WORDS.broke)
+        if (attempt >= 1) throw e instanceof CrmFilesError ? e : googleBroke()
       }
     }
   }
@@ -1734,6 +2055,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
 
   async function refreshed(id: string): Promise<CrmNode> {
     snap = null
+    dropCopy()
     gen++
     return nodeOf(id)
   }
@@ -1918,6 +2240,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       return o.pins?.() ?? null
     },
     pinTree,
+    close: () => meta?.flush(),
     syncTree,
     usersTree,
     generation: () => gen,
@@ -1971,18 +2294,34 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       }
     },
 
+    // F-451 step 1: what a person looks at (a listing, one node) may be served from a list of any age while the CRM's own is fetched behind (load); every write path above uses the strict nodeOf/childrenOf.
     async children(id) {
-      return withPins(await childrenOf(id))
+      return withPins(await childrenOf(id, 'start'))
     },
 
-    node: nodeOf,
+    node: id => nodeOf(id, 'start'),
+
+    // F-451 step 1: the size and time of a file's CRM record, nothing more (the cloud folder's download checks them before each part): from the list of any age, with no folder list and no upload check.
+    async fileMeta(id) {
+      if (id.startsWith('ufile:')) {
+        const n = (await findFile(id)).node
+        return { size: n.size, modifiedAt: n.modifiedAt }
+      }
+      const { f } = await findRaw(id)
+      const size = sizeOf(f)
+      const at = f.updatedAt ?? f.createdAt
+      return { ...(size !== null ? { size } : {}), ...(at ? { modifiedAt: at } : {}) }
+    },
 
     async file(id) {
       const g = id.startsWith('gone:readme:') || id.startsWith('kept:') ? goneFile(id) : null
       if (g) return { stream: g.path ? createReadStream(g.path) : Readable.from([g.bytes ?? Buffer.alloc(0)]), size: g.node.size ?? 0, type: g.node.type ?? 'application/octet-stream', name: g.node.name }
       // The CRM's own list for this account says which file this is (findFile); o813f / o048b: one it keeps in Google Drive comes through Google's Drive API, once the CRM has said
       // yes for this very file.
-      const { f } = await findFile(id)
+      // F-451 step 1: the record comes from the list of any age (findRaw: no folder list, no upload check); from a list older than STALE_MS the CRM is asked about THAT file before anything kept on this PC is served
+      // (a file taken away since is then refused, as it is for a fresh list).
+      const { f, old } = await findRaw(id)
+      if (old) await crmLetsOpen(f).catch(e => { throw stamped(e, 'crm-check', f) })
       // o4fb7: a file opened before (this very version) comes from this PC's disk; one opened now is kept while it streams (one download, however many read it at once).
       if (cacheable(f)) {
         const key = cacheKey(f)
@@ -2000,6 +2339,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       }
       const driveId = apiDriveId(f)
       if (driveId) {
+        tokenAhead()
         await crmLetsOpen(f).catch(e => { throw stamped(e, 'crm-check', f) })
         const viaApi = await driveWhole(driveId, f).catch(e => { throw stamped(e, 'drive-api', f) })
         if (viaApi) return viaApi
@@ -2045,13 +2385,43 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       }
       // ocbbf: when the CRM cannot be asked, a copy kept on this PC (finished, whatever its version) is read instead; a refusal of the CRM is still a refusal.
       const fromKeptCopy = async (): Promise<Buffer | null> => (await o.pins?.()?.readOffline(id, start, length)) ?? null
+      // F-451 LOW-2: the copy answers only when the CRM gave NO answer (crm-down: the network, a time-out, a 5xx, its 429/503 back-off; or a failure that is no CRM answer at all) and for a 404 (the CRM no longer shows
+      // the file: the copy is the person's own download, "Access removed"). A refusal (401, 403, 409..., or the app signed out) stays a refusal and serves nothing, wherever in this read it came.
+      const keptMayAnswer = (e: unknown): boolean => (e instanceof CrmFilesError ? e.code === 'crm-down' || e.code === 'notfound' : (e as Error)?.name !== 'CrmNotSignedIn')
+      // ...and (F-451, Lead 7 Dec) when GOOGLE gave no answer for the bytes (it broke), but ONLY where `yesFor` says the CRM's yes was received for this file: it is asked for again here (kept a minute per file, so no new
+      // call in a read that has just had it), and a refusal then stays a refusal. Where the yes failed, was refused or was not asked, no site passes `yesFor`.
+      const keptAnswer = async (e: unknown, yesFor?: RawFile): Promise<Buffer | null> => {
+        if (keptMayAnswer(e)) return await fromKeptCopy()
+        if (!yesFor || !GOOGLE_BROKE.has(e as object)) return null
+        try {
+          await crmLetsOpen(yesFor)
+        } catch (y) {
+          const kept = await keptAnswer(y)
+          if (kept) return kept
+          throw stamped(y, 'crm-check', yesFor)
+        }
+        return await fromKeptCopy()
+      }
       let f: RawFile
+      let old = false
       try {
-        ;({ f } = await findFile(id))
+        // F-451 step 1: from the list of any age, with no folder list and no upload check (findRaw).
+        ;({ f, old } = await stage('list', () => findRaw(id)))
       } catch (e) {
-        const kept = await fromKeptCopy()
+        const kept = await keptAnswer(e)
         if (kept) return kept
         throw e
+      }
+      // F-451 step 1 (the CRM's yes before bytes, kept): from a list older than STALE_MS the CRM is asked about THAT file before anything kept on this PC (the bytes cache) is served, so a file taken away since is
+      // refused as it is for a fresh list. The offline copies the person asked for (Keep on this PC) still answer when the CRM cannot be asked.
+      if (old) {
+        try {
+          await crmLetsOpen(f)
+        } catch (e) {
+          const kept = await keptAnswer(e)
+          if (kept) return kept
+          throw stamped(e, 'crm-check', f)
+        }
       }
       // o813f / o048b: a file the CRM keeps in Google Drive is read through Google's Drive API (ranged requests, or one whole download below), once the CRM has said yes for this
       // very file.
@@ -2070,13 +2440,13 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
           if (!filling && (!driveId || f.fileSize === null || f.fileSize <= WHOLE_DOWNLOAD_UPTO)) filling = bytes.fill(key, sourceOf(f))
           if (filling) {
             try {
-              await filling.started
+              await stage('fill', () => filling.started)
               fromCache = !driveId || throughCrm.has(key) || start <= filling.written() + AHEAD_BYTES
               // A range far ahead is asked of the API below; should the API not give it, it waits for this download after all.
               if (!fromCache) waitForDownload = () => bytes.read(key, start, length)
             } catch (e) {
               if (!tooBigToKeep(e)) {
-                const kept = await fromKeptCopy()
+                const kept = await keptAnswer(e, f)
                 if (kept) return kept
                 throw e
               }
@@ -2089,8 +2459,13 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
         }
       }
       if (driveId) {
+        tokenAhead()
         await crmLetsOpen(f).catch(e => { throw stamped(e, 'crm-check', f) })
-        const viaApi = await drivePart(driveId, start, length).catch(e => { throw stamped(e, 'drive-api', f) })
+        const viaApi = await drivePart(driveId, start, length).catch(async (e: unknown) => {
+          const kept = await keptAnswer(e, f)
+          if (kept) return kept
+          throw stamped(e, 'drive-api', f)
+        })
         if (viaApi) return viaApi
         const fromDownload = await waitForDownload?.()
         if (fromDownload) return fromDownload
@@ -2099,7 +2474,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       try {
         r = await client.request('GET', `org/files/${encodeURIComponent(f.id)}/raw`, { headers: { range: `bytes=${start}-${start + length - 1}` } })
       } catch (e) {
-        const kept = await fromKeptCopy()
+        const kept = await keptAnswer(e)
         if (kept) return kept
         if ((e as Error)?.name === 'CrmNotSignedIn') throw stamped(new CrmFilesError(409, 'crm-signin', CRM_FILES_REASONS.signedOut), 'crm-raw', f)
         throw stamped(new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown), 'crm-raw', f)
@@ -2273,5 +2648,25 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       throw new CrmFilesError(403, 'nodelete', CRM_FILES_REASONS.noDelete)
     }
   }
+  service.callTally = () => tally
+  // F-451 step 0: a read that went over the network says where its time went (the CRM's list, the CRM's yes, the Google token, Google's first answer, the body): one line, no name, no id. Reads served from the
+  // bytes cache or a kept copy are not told (they are fast and many); a read that is slow or failed always is.
+  const readNow = new Map<string, number>()
+  const rawFileBytes = service.fileBytes.bind(service)
+  service.fileBytes = (id, start, length) =>
+    readWithStages(
+      now,
+      () => rawFileBytes(id, start, length),
+      (stages, totalMs, ok) => {
+        const net = ['yes', 'token', 'google', 'body', 'fill'].some(n => stages.has(n)) || stages.ms('list') >= 250
+        if (!net && ok) return
+        const t = now()
+        const first = !(t - (readNow.get(id) ?? -Infinity) < 60_000)
+        readNow.set(id, t)
+        if (readNow.size > 300) readNow.delete(readNow.keys().next().value as string)
+        if (ok && !first && totalMs < 700) return
+        speedLog.note(`crm read: ${ok ? 'ok' : 'FAILED'}, ${first ? 'first of this file lately' : 'again'}, total ${Math.round(totalMs)} ms (${stages.words()})`)
+      },
+    )
   return service
 }

@@ -9,8 +9,11 @@ import type { CrmPinMark, CrmPins } from '../../shared/crm-files.ts'
 export interface PinsHostOptions {
   /** The engine's cache folder (the state folder's crm-pins). */
   dir: string
-  /** The whole accessible tree, as the service sees it now (folders and files, with versions and sizes). */
-  tree(): Promise<PinItem[]>
+  /**
+   * The whole accessible tree, as the service sees it now (folders and files, with versions and sizes). `pinned` = the ids of what is kept now (F-451 step 1b: the service asks the CRM for the folders
+   * of the projects that have something kept in them, not of every project).
+   */
+  tree(pinned: readonly string[], opt?: { periodic?: boolean }): Promise<PinItem[]>
   /** Bytes of a file's current content (the service's fileBytes). */
   fetchBytes(id: string, start: number, length: number): Promise<Buffer>
   log?: { info(m: string): void; warn(m: string): void }
@@ -78,16 +81,37 @@ export function createPinsHost(o: PinsHostOptions): PinsHost {
     removalGraceMs: o.removalGraceMs,
   })
 
-  async function refresh(): Promise<void> {
-    const items = await o.tree()
+  async function refreshNow(periodic = false): Promise<void> {
+    // F-451 step 3: only the look on the 60 s tick says it is periodic (it shares the CRM's list with the folder's pass); one a pin or an unpin asked for must see the CRM as it is.
+    const items = await o.tree(engine.listPins().map(p => p.id), periodic ? { periodic: true } : undefined)
     names.clear()
     for (const it of items) names.set(it.id, it.name)
     await engine.reconcile(items)
   }
+  // F-451 step 1b: one look at a time. The 60 s tick used to start a new look while the last was still asking the CRM (a slow CRM piled looks up on each other); now a tick that finds a look running does
+  // nothing, and a look asked for by a pin or an unpin (which must see the pins as they are now) waits for the one running and then runs once (all that ask meanwhile share that one).
+  let running: Promise<void> | null = null
+  let queued: Promise<void> | null = null
+  function startLook(periodic = false): Promise<void> {
+    const p: Promise<void> = refreshNow(periodic).finally(() => {
+      if (running === p) running = null
+    })
+    running = p
+    return p
+  }
+  function refresh(): Promise<void> {
+    if (queued) return queued
+    if (!running) return startLook()
+    queued = running.catch(() => undefined).then(() => {
+      queued = null
+      return startLook()
+    })
+    return queued
+  }
   /** Looks at the tree while anything is kept (a removal and a changed file are seen this way). Failures are said once in the log; the next look tries again. */
   function tick(): void {
-    if (closed || engine.listPins().length === 0) return
-    refresh().catch(e => o.log?.warn(`pins: the tree could not be read (${e instanceof Error ? e.message : String(e)})`))
+    if (closed || running || engine.listPins().length === 0) return
+    startLook(true).catch(e => o.log?.warn(`pins: the tree could not be read (${e instanceof Error ? e.message : String(e)})`))
   }
 
   function view(): CrmPins {

@@ -81,7 +81,8 @@ export function deliveryBlockWords(reason: DeliveryBlockReason, targetPcName?: s
     case 'runtime-mismatch':
     case 'generation-changed': return 'The destination terminal restarted or changed execution. Refresh the chat before a new send. Nothing was typed.'
     case 'pc-control-denied': return 'Typing into this PC-control chat is not authorized. Nothing was typed.'
-    case 'composer-unavailable':
+    // 7 Dec (F-452): also what a send to a chat that was just started says when the chat's box did not come up in time (it may still be starting).
+    case 'composer-unavailable': return "The chat's input box could not be read. A chat that was just started may still be coming up: send again in a moment, or inspect the terminal. Nothing was typed."
     case 'screen-unavailable': return 'The current terminal input could not be read safely. Inspect the terminal. Nothing was typed.'
     case 'input-changed': return 'Someone changed the terminal input before submission. Inspect it before a new send. Nothing was typed.'
     case 'empty-message': return 'There was no message text to submit. Nothing was typed.'

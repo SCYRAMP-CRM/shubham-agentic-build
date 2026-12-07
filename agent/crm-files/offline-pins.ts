@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { type FileHandle, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
@@ -354,6 +355,8 @@ export function createOfflinePins(o: OfflinePinsOptions): OfflinePins {
   const partPath = (fileId: string, version: string) => `${blobPath(fileId, version)}.part`
   const storeFile = () => path.join(o.dir, PIN_STORE_FILE)
 
+  /** F-451 quiet passes: the store as last written (null: not by this run). The 60 s look at the tree ends in a persist even when nothing changed; the same text is not written again while the file is there. */
+  let storeText: string | null = null
   /** Write the store whole, through a temp file (a crash leaves the old or the new, never half). Serialised. */
   function persist(): Promise<void> {
     if (soonTimer) {
@@ -364,12 +367,15 @@ export function createOfflinePins(o: OfflinePinsOptions): OfflinePins {
       .then(async () => {
         if (closed) return
         const file = storeFile()
+        const text = JSON.stringify(store)
+        if (text === storeText && existsSync(file)) return
         await mkdir(path.dirname(file), { recursive: true })
         const tmp = `${file}.tmp`
-        await writeFile(tmp, JSON.stringify(store))
+        await writeFile(tmp, text)
         for (let i = 0; ; i++) {
           try {
             await rename(tmp, file)
+            storeText = text
             return
           } catch (e) {
             const code = (e as NodeJS.ErrnoException).code ?? ''

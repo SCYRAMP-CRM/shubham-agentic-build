@@ -89,6 +89,9 @@ export const LATCH_CLASSES: Readonly<Record<string, LatchClass>> = {
   goal_progress: 'note',
   // F-362: marks a goal of the chat's own floor as waiting for him (one cleaned line in the app's own file); it changes nothing in the CRM, acts on nothing and cannot be ended by the chat, so it is as harmless as a note.
   goal_wait: 'note',
+  // F-453: one cleaned status line (or one note) in the app's own file for the chat's own floor; it changes nothing in the CRM and acts on nothing, so it is as harmless as a note.
+  prompt_status: 'note',
+  floor_note_add: 'note',
   // They only prepare: his own tap sends.
   prepare_send: 'prepare',
   wa_prepare_send: 'prepare',

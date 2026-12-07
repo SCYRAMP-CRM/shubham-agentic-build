@@ -1,7 +1,7 @@
 import { readFileSync, statSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { MAX_NOTES_FILE_BYTES, addNote, deleteNote, editNote, notesForWire, parseFloorNotes, serializeFloorNotes, type FloorNote, type FloorNotesFile, type NotesRead } from '../../shared/floor-notes.ts'
+import { MAX_NOTES_FILE_BYTES, addAgentNote, addNote, deleteNote, editNote, notesForWire, parseFloorNotes, serializeFloorNotes, type FloorNote, type FloorNotesFile, type NotesRead } from '../../shared/floor-notes.ts'
 import { writeAtomic } from '../config.ts'
 import type { Logger } from '../log.ts'
 
@@ -16,7 +16,7 @@ export const NOTE_REQUEST_KEEP_MS = 600_000
 const NOTE_REQUESTS_MAX = 500
 
 export class FloorNotesError extends Error {
-  readonly kind: 'unreadable' | 'bad' | 'full' | 'full-all' | 'big' | 'missing' | 'write-failed'
+  readonly kind: 'unreadable' | 'bad' | 'full' | 'full-all' | 'big' | 'missing' | 'write-failed' | 'agent-note'
   constructor(kind: FloorNotesError['kind']) {
     super(kind)
     this.kind = kind
@@ -28,6 +28,8 @@ export interface FloorNotes {
   list(floorId: string): FloorNote[]
   /** A new note. With a `requestId` seen in the last 10 minutes for this floor, the note that press made is returned and nothing new is written. */
   add(floorId: string, text: unknown, author: { id: string; name: string }, requestId?: string): FloorNote
+  /** F-453: an agent's own note for its own floor (floor_note_add): append only, marked as the agent's; the oldest agent notes make room, a person's are never touched. */
+  addAgent(floorId: string, text: unknown, agent: { id: string; name: string }): FloorNote
   edit(floorId: string, noteId: string, text: unknown): FloorNote
   remove(floorId: string, noteId: string): void
 }
@@ -95,6 +97,13 @@ export function createFloorNotes(o: {
         if (presses.size >= NOTE_REQUESTS_MAX) presses.delete(presses.keys().next().value as string)
         presses.set(key, { at: t, note: done.note })
       }
+      return done.note
+    },
+    addAgent(floorId, text, agent) {
+      const before = mustRead()
+      const done = addAgentNote(before, floorId, text, agent, iso(), newId())
+      if ('refused' in done) throw new FloorNotesError(done.refused)
+      save(done.file, floorId, 'added by an agent')
       return done.note
     },
     edit(floorId, noteId, text) {

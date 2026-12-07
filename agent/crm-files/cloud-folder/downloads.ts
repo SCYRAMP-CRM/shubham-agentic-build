@@ -14,8 +14,20 @@ import type { FetchAsk, MainMessage } from './protocol.ts'
 export const PART_BYTES = 4 * 1024 * 1024
 /** A part that takes longer than this fails the download (Windows itself gives up after 60 s without news). */
 export const PART_MS = 45_000
+/**
+ * F-451 step 5 (C): parts of ONE download asked of the CRM files service at once. The parts went one after the other (each one a ranged request of its own for a Drive file over 100 MB: a round trip and 4 MiB of
+ * transfer each, nothing overlapping); now the next part is already on its way while this one is waited for. At most this many parts of one download are asked for (so at most this many times 4 MiB are held, the
+ * part being sent included: a download holds up to 8 MiB). The FIRST part is asked alone (the CRM's yes comes with it, kept for the parts after; a file of one part, or a refusal, never asks for a second).
+ */
+export const PARTS_AHEAD = 2
 /** Downloads at once; more wait their turn. */
 export const PARALLEL = 4
+/**
+ * F-451 step 2: of those, the downloads of files being KEPT (the host brings them: Windows' "Always keep on this device", the page's Keep on this PC) may take at most this many places, so one is always
+ * free for a person's open: an open of a file that is not being kept starts at once, however many kept files wait (V4, 7 Dec: 2,988 kept files of the Users folder shared the 4 places first come first served,
+ * and a 2 KB open waited behind them).
+ */
+export const KEEP_PARALLEL = PARALLEL - 1
 /** F-420 fixes (F5): what a program that opens a file changed in the CRM since it was placed is told (in the status). */
 export const CHANGED_IN_CRM = 'It was changed in the CRM since it was put in this folder, so its old size cannot hold the new bytes: the new version is put here within a minute. Open it again then.'
 /** Free space this PC keeps: a download that would go below it fails (plainly) instead of filling the disk. */
@@ -39,6 +51,17 @@ export interface DownloadsOptions {
   /** Tests: a smaller part. */
   partBytes?: number
   partMs?: number
+  /** Tests: parts of one download asked at once (default PARTS_AHEAD; 1 = one after the other, as before step 5). */
+  partsAhead?: number
+  /**
+   * F-451 step 2: whether this file's download is a KEPT file being brought by the host (true) or a program's own open (false, the default). A kept file's download waits behind every open, and takes at most
+   * KEEP_PARALLEL places. Left out = every ask is an open (first come first served, as before).
+   */
+  bulk?: (id: string) => boolean
+  /** F-451 step 0: where one line per download is told (how long it waited in the queue, how long it was served, how it ended); no name, no id. Left out = nothing is told. */
+  speed?: { note(line: string): void }
+  /** Tests: the clock. */
+  now?: () => number
 }
 
 export interface Downloads {
@@ -65,7 +88,13 @@ export function statusOf(e: unknown): number {
 export function createDownloads(o: DownloadsOptions): Downloads {
   const part = o.partBytes ?? PART_BYTES
   const partMs = o.partMs ?? PART_MS
+  const partsAhead = Math.max(1, o.partsAhead ?? PARTS_AHEAD)
+  /** A program's opens (first), and the downloads of kept files (after them, KEEP_PARALLEL at most at once). */
   const waiting: FetchAsk[] = []
+  const keepWaiting: FetchAsk[] = []
+  /** The transfers of kept files that are queued or served now. */
+  const keepLane = new Set<string>()
+  let keepRunning = 0
   /** The transfers being served now, and those of them Windows cancelled. */
   const active = new Set<string>()
   const cancelled = new Set<string>()
@@ -80,7 +109,11 @@ export function createDownloads(o: DownloadsOptions): Downloads {
     if (failures.size > FAILURES_KEPT) failures.delete(failures.keys().next().value as string)
   }
 
-  const fail = (a: FetchAsk, status: number) => o.send({ type: 'fail', conn: a.conn, transfer: a.transfer, offset: a.offset, length: a.length, status })
+  const clock = o.now ?? Date.now
+  /** When each ask came and which transfers were answered with a failure (to tell how a download ended). */
+  const queuedAt = new Map<string, number>()
+  const lost = new Set<string>()
+  const fail = (a: FetchAsk, status: number) => (lost.add(a.transfer), o.send({ type: 'fail', conn: a.conn, transfer: a.transfer, offset: a.offset, length: a.length, status }))
 
   const within = <T>(p: Promise<T>): Promise<T> =>
     new Promise<T>((resolve, reject) => {
@@ -115,24 +148,48 @@ export function createDownloads(o: DownloadsOptions): Downloads {
     // F-420 fixes (F5): the bytes served are the CRM's CURRENT ones, so they must be of the version the placeholder was made from (its size is fixed): the CRM's current size and time are
     // compared with the placeholder's before each part; a file changed in the CRM since fails plainly at once (never a cut or mixed file) and a pass soon puts the new version in place
     const sameVersion = async (): Promise<boolean> => {
-      const now = await within(svc.node(a.id))
+      // F-451 step 1: the size and time of the CRM's record from the list of any age (fileMeta: no folder list, no upload check), so an open waits for no CRM call of that kind; a service without it is asked node().
+      const now = await within(svc.fileMeta ? svc.fileMeta(a.id) : svc.node(a.id))
       if (typeof now.size === 'number' && now.size !== a.size) return false
       return !(place.crmAt && now.modifiedAt && now.modifiedAt !== place.crmAt)
     }
     try {
       await track(svc.syncLog, { direction: 'down', via: 'folder', name: place.name, folder: place.folder, size: a.size }, async t => {
+        // F-451 step 5 (C): the parts asked for and not yet sent, in order (at most `depth`); a part is asked as it was (its version checked, then fileBytes), only earlier. Its failure is taken when its turn comes (a part
+        // that fails while an earlier one is awaited is not an unhandled rejection) and dropped, with its bytes, when the download ends first (a cancel, a close, a failure before it).
+        const ahead: { n: number; p: Promise<Buffer> }[] = []
+        let askAt = start
+        const askPart = (at: number, n: number): Promise<Buffer> => {
+          const p = (async () => {
+            if (!(await sameVersion())) throw Object.assign(new Error(CHANGED_IN_CRM), { status: 409, changedInCrm: true })
+            const bytes = await within(svc.fileBytes(a.id, at, n))
+            if (bytes.length !== n) throw Object.assign(new Error('The CRM\'s file is not the size it said; the folder takes the new size at its next pass. Open it again then.'), { status: 409 })
+            return bytes
+          })()
+          p.catch(() => undefined)
+          return p
+        }
+        const askMore = (depth: number) => {
+          while (ahead.length < depth && askAt < end) {
+            const n = Math.min(part, end - askAt)
+            ahead.push({ n, p: askPart(askAt, n) })
+            askAt += n
+          }
+        }
+        if (pos < end && !closed && !cancelled.has(a.transfer)) askMore(1) // the first part alone
         while (pos < end) {
           if (closed || cancelled.has(a.transfer)) {
             t?.cancel()
             return
           }
+          const next = ahead.shift() as { n: number; p: Promise<Buffer> }
+          const bytes = await next.p
+          // the part was asked for before its turn: the CRM's version is looked at once more before its bytes go to Windows (a file changed meanwhile is never served as a mixed file)
           if (!(await sameVersion())) throw Object.assign(new Error(CHANGED_IN_CRM), { status: 409, changedInCrm: true })
-          const n = Math.min(part, end - pos)
-          const bytes = await within(svc.fileBytes(a.id, pos, n))
-          if (bytes.length !== n) throw Object.assign(new Error('The CRM\'s file is not the size it said; the folder takes the new size at its next pass. Open it again then.'), { status: 409 })
-          o.send({ type: 'transfer', conn: a.conn, transfer: a.transfer, offset: pos, data: new Uint8Array(bytes), total: a.size, done: pos + n })
-          pos += n
+          o.send({ type: 'transfer', conn: a.conn, transfer: a.transfer, offset: pos, data: new Uint8Array(bytes), total: a.size, done: pos + next.n })
+          pos += next.n
           t?.progress(pos - start)
+          if (!closed && !cancelled.has(a.transfer)) askMore(partsAhead)
         }
         if (pos >= end) failures.delete(a.id)
       })
@@ -144,12 +201,25 @@ export function createDownloads(o: DownloadsOptions): Downloads {
   }
 
   function pump() {
-    while (!closed && running < PARALLEL && waiting.length) {
-      const a = waiting.shift()!
+    while (!closed && running < PARALLEL) {
+      // A person's open first; a kept file's download only while fewer than KEEP_PARALLEL of them are served.
+      const a = waiting.shift() ?? (keepRunning < KEEP_PARALLEL ? keepWaiting.shift() : undefined)
+      if (!a) break
+      const keep = keepLane.has(a.transfer)
       running++
+      if (keep) keepRunning++
       active.add(a.transfer)
+      const waited = clock() - (queuedAt.get(a.transfer) ?? clock())
+      queuedAt.delete(a.transfer)
+      const t0 = clock()
+      const inLine = waiting.length + keepWaiting.length
+      const alongside = running - 1
       void serve(a).finally(() => {
+        const how = cancelled.has(a.transfer) ? 'cancelled' : lost.delete(a.transfer) ? 'failed' : 'ok'
+        o.speed?.note(`cloud open: queued ${waited} ms (${inLine} more in line, ${alongside} served alongside${keep ? ', a kept file' : ''}), served ${Math.max(0, clock() - t0)} ms, ${Math.ceil(a.length / 1024)} KB asked, ${how}`)
         running--
+        if (keep) keepRunning--
+        keepLane.delete(a.transfer)
         active.delete(a.transfer)
         cancelled.delete(a.transfer)
         pump()
@@ -163,20 +233,33 @@ export function createDownloads(o: DownloadsOptions): Downloads {
         for (const a of asks) fail(a, NTSTATUS.UNSUCCESSFUL)
         return
       }
-      waiting.push(...asks)
+      for (const a of asks) {
+        queuedAt.set(a.transfer, clock())
+        if (o.bulk?.(a.id) === true) {
+          keepLane.add(a.transfer)
+          keepWaiting.push(a)
+        } else waiting.push(a)
+      }
       pump()
     },
     cancel(transfers) {
       for (const t of transfers) {
         if (active.has(t)) cancelled.add(t)
+        queuedAt.delete(t)
         for (let k = waiting.length - 1; k >= 0; k--) if (waiting[k].transfer === t) waiting.splice(k, 1)
+        for (let k = keepWaiting.length - 1; k >= 0; k--) {
+          if (keepWaiting[k].transfer === t) {
+            keepWaiting.splice(k, 1)
+            keepLane.delete(t)
+          }
+        }
       }
     },
     close() {
       closed = true
-      for (const a of waiting.splice(0)) fail(a, NTSTATUS.UNSUCCESSFUL)
+      for (const a of [...waiting.splice(0), ...keepWaiting.splice(0)]) fail(a, NTSTATUS.UNSUCCESSFUL)
     },
-    busy: () => running + waiting.length,
+    busy: () => running + waiting.length + keepWaiting.length,
     lastFailure: id => failures.get(id) ?? null,
   }
 }

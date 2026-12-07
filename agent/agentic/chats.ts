@@ -369,6 +369,12 @@ export interface ChatPoolOptions {
    */
   oldWay?: () => boolean
   /**
+   * 7 Dec (F-452): how long a Claude chat that has NOT yet shown its input box counts as "starting". A simple send to such a chat (younger than this) waits for the
+   * box, up to this long, before it types anything; the box must then stay readable `coldSettleMs` (a half-drawn frame is not a box). Tests shorten them.
+   */
+  coldStartMs?: number
+  coldSettleMs?: number
+  /**
    * 12 Nov (sync design change, plan rules 2-3): the chat's state from Claude's TRANSCRIPT (Agent 12's reader; no new hooks). `asking(sessionId)`: a question
    * is open, so a send is REFUSED as "asking" (nothing typed, never shown as sent) and must be sent again after the answer. `transcriptTook(sessionId,
    * text, since)`: a user or enqueue row carrying the text since `since`. Absent: the send is confirmed by Claude's prompt report alone.
@@ -502,6 +508,11 @@ interface Chat {
   delivering?: Promise<SendResult>
   /** 12 Nov (Stage 1): the simple sends of this chat, one after another, so two pastes never interleave. */
   simpleTail?: Promise<unknown>
+  /**
+   * 7 Dec (F-452): this Claude chat is past its start: its screen has shown the input box, or claude has taken a prompt, or a simple send to it was taken, or it was
+   * taken over from the chat host (it was running already). Never cleared. Until then a simple send waits for the box (simpleOne).
+   */
+  warm?: boolean
   generation?: string
   inputEpoch?: number
   /** F-193: the live mirror of its input line (made when a chat box first asks), until when the old direct paste is in flight, and when a person last typed in it. */
@@ -886,6 +897,10 @@ export function createChatPool(o: ChatPoolOptions): ChatPool {
    * 12 Nov (oad50, Sync Stage 1, Special's part): the simple send for a Claude chat, the default. One paste, one Enter, in order behind any earlier
    * simple send of this chat. Nothing is refused for what the screen shows (draft, menu, unresolved, mirror): his words go in. Claude's own prompt
    * report is the only confirmation; if it does not come within 5 s the send is "unconfirmed" (grey, quiet) and is NEVER sent again.
+   * One exception, 7 Dec (F-452, found by Agent 7 in the call scratch check): a chat that was JUST started has not drawn its box yet, and a paste and Enter typed
+   * before that are lost (the text stays in the box as a draft, the answer is "delivery not confirmed"). Such a chat (warm is not set, and it started less than
+   * coldStartMs ago) is waited for BEFORE anything is typed; the wait is bounded and ends in a refusal with nothing typed. A chat that is past its start is not
+   * looked at: the send is exactly as it was.
    */
   function simpleSend(c: Chat, text: string, opt?: DeliveryOptions): Promise<SendResult> {
     const run = (c.simpleTail ?? Promise.resolve()).then(() => simpleOne(c, text, opt), () => simpleOne(c, text, opt))
@@ -903,7 +918,25 @@ export function createChatPool(o: ChatPoolOptions): ChatPool {
     const began = Date.now(), marks: [DeliveryMark, number][] = []
     const mark = (name: DeliveryMark) => { if (marks.length < 16) marks.push([name, Date.now() - began]) }
     // Every end is reported (counts-only delivery log): which branch ended the send, and when.
-    const done = (result: SendResult, cause: DeliveryCause): SendResult => { mark('end'); try { opt?.onReport?.({ result, cause, marks }) } catch { /* diagnostics never change a send */ } return result }
+    const done = (result: SendResult, cause: DeliveryCause): SendResult => { if (result === 'sent') c.warm = true; mark('end'); try { opt?.onReport?.({ result, cause, marks }) } catch { /* diagnostics never change a send */ } return result }
+    // 7 Dec (F-452): a chat still starting (no box shown yet, started less than coldStartMs ago) is waited for before anything is typed. A chat past its
+    // start (warm) skips all of this: that send is as it was.
+    const coldMs = o.coldStartMs ?? 30_000
+    if (opt?.waitUntilReady && c.engine === 'claude' && c.warm !== true && Date.now() - Date.parse(c.info.startedAt) < coldMs) {
+      mark('wait-ready')
+      const until = Date.now() + coldMs, warm = () => c.warm === true // (a function: the output handler sets it while this waits)
+      while (!warm()) {
+        if (c.exited) return done('gone', 'terminal-gone')
+        if (opt.guard?.() === false) { opt.onBlocked?.('input-changed'); return done('blocked', 'guard-revoked') }
+        // Nothing of the message is typed yet: a refusal, safe to send again.
+        if (Date.now() >= until) { opt.onBlocked?.('composer-unavailable'); return done('blocked', 'screen-unreadable') }
+        await sleep(100)
+      }
+      // The box is up: it must stay readable a moment (a frame half drawn is not a box) before the first key goes in.
+      await sleep(o.coldSettleMs ?? 300)
+      if (c.exited) return done('gone', 'terminal-gone')
+      if (opt.guard?.() === false) { opt.onBlocked?.('input-changed'); return done('blocked', 'guard-revoked') }
+    }
     // Claude has a question open (the transcript says so, exact): nothing is typed; the send is refused as "asking", never shown as sent.
     if (signals?.asking?.(sid)) { opt?.onBlocked?.('asking'); return done('blocked', 'menu-appeared') }
     if (!write(c, PASTE_START)) return done('gone', 'write-refused')
@@ -1040,6 +1073,8 @@ export function createChatPool(o: ChatPoolOptions): ChatPool {
       noteState(c, data)
       c.lastOutputAt = Date.now()
       if ((claudeState(c) ?? c.state) === 'running') c.lastActive = c.lastOutputAt
+      // 7 Dec (F-452): the first time the screen shows claude's input box the chat is past its start (read only until then).
+      if (c.warm !== true && c.engine === 'claude') { try { if (boxComposer(c.screen.lines(), c.screen.typedLines()) !== null) c.warm = true } catch { /* an unreadable frame is not a box */ } }
       answerGates(c, data)
       c.mirror?.poke()
       for (const v of c.viewers) {
@@ -1813,6 +1848,8 @@ export function createChatPool(o: ChatPoolOptions): ChatPool {
         screen: createScreen(size.cols, size.rows),
         // Long past its start gates (and nobody but a person answers a question that comes later).
         gates: { trust: false, trustTries: 0, resume: false, scan: '', until: 0 },
+        // 7 Dec (F-452): a chat taken over from the chat host was running already: never "starting".
+        warm: true,
       }
       noteConsole(replay)
       // What it was doing, read off what it printed (a menu waiting, the spinner): in slices, as it came.
@@ -1858,6 +1895,7 @@ export function createChatPool(o: ChatPoolOptions): ChatPool {
           changed()
         }
       }
+      c.warm = true // 7 Dec (F-452): claude took a prompt: it is past its start
       ;(c.seen ??= []).push({ norm: squashPrompt(text, length > text.length), cut: length > text.length, id: promptId, at: Date.now() })
       if (c.seen.length > 30) c.seen.shift()
     },

@@ -16,7 +16,8 @@ import { byName, FsStatusError, NT, WRITE_PART, type FsEntry } from './winfsp-op
 // (legalWindowsName/namesOf: forbidden characters become "_", names that differ only by case are told apart by id), so the same file has the same name in both ways.
 //
 // Reads go through a READ-AHEAD cache of fixed blocks: a read is served from 4 MiB blocks fetched with ranged requests; the next block is fetched ahead when a file is read in order, hiding the
-// CRM's latency. MEMORY IS BOUNDED, said here once: at most MAX_BLOCKS blocks (16 × 4 MiB = 64 MiB) are kept (the oldest are dropped), plus the blocks being fetched; nothing else is held.
+// CRM's latency. MEMORY IS BOUNDED, said here once: at most MAX_BLOCKS blocks (16 × 4 MiB = 64 MiB) are kept (the oldest are dropped), plus the blocks being fetched, plus (F-451 step 5) at most ONE first slice of
+// at most SLICE_MAX_BYTES (1 MiB) for each block that is being fetched (it is dropped the moment its block has landed or failed); nothing else is held.
 //
 // o6e65 S9b, the saves. A program that writes to the drive writes into a STAGING FILE on this PC (<spool>/.staging/<uuid>.part), never into memory (a write part is at most WRITE_PART). When its last
 // handle closes with bytes written, the staging file is MOVED into the agent's spool (spool.ts: a rename on one disk, instant whatever the size) and the save is acknowledged; the spool sends it to the
@@ -27,6 +28,13 @@ import { byName, FsStatusError, NT, WRITE_PART, type FsEntry } from './winfsp-op
 
 export const BLOCK_BYTES = 4 * 1024 * 1024
 export const MAX_BLOCKS = 16
+/**
+ * F-451 step 5 (the first slice): a read that finds its block NOT on its way waited until the whole 4 MiB block had arrived before it got byte 1. It now asks, beside the block, for a SLICE of it: the SLICE_BYTES
+ * (256 KiB) around what it needs, rounded to whole slices (a window of at most SLICE_MAX_BYTES), and is answered from the slice as soon as that has arrived; the rest of the block is still fetched whole and still
+ * answers every read outside the window.
+ */
+export const SLICE_BYTES = 256 * 1024
+export const SLICE_MAX_BYTES = 4 * SLICE_BYTES
 /** The most an existing file may be to be changed in place (its bytes are copied to the staging file first). A larger one is replaced by saving a whole new file over it (emptied first). */
 export const MODIFY_MAX = 256 * 1024 * 1024
 export const STAGING_DIR = '.staging'
@@ -80,6 +88,8 @@ async function guarded<T>(fn: () => Promise<T>): Promise<T> {
 export interface CrmFsHandler extends AsyncFsHandler {
   /** Blocks held now (tests: the bound). */
   heldBlocks(): number
+  /** F-451 step 5: first slices held now (tests: one per block being fetched, none once it has landed). */
+  heldSlices(): number
   /** Saves are possible through this handler (the service keeps a spool). */
   writes: AsyncFsWrites
   /** At the end of the drive: the temporary copies of the little side files go; nothing a person saved is touched. */
@@ -92,6 +102,8 @@ export interface CrmFsOptions {
   /** Tests: smaller blocks / fewer kept. */
   blockBytes?: number
   maxBlocks?: number
+  /** F-451 step 5: the size of the first slice of a block (default SLICE_BYTES; 0 = no first slice, as before). A block no longer than a slice is fetched whole, as before. */
+  sliceBytes?: number
   /** The "Save into the drive" setting: false = EVERY change is refused (write protected), whatever else is true. Left out = allowed (tests). The drive's start gives it the setting, which is OFF unless the person turned it on. */
   allowWrites?: () => boolean
   /** Tests: where staging files go (default: <spool>/.staging). */
@@ -139,6 +151,8 @@ interface Session {
 export function createCrmFsHandler(service: () => CrmFilesService | null, opt: CrmFsOptions = {}): CrmFsHandler {
   const BLOCK = opt.blockBytes ?? BLOCK_BYTES
   const MAX = opt.maxBlocks ?? MAX_BLOCKS
+  const SLICE = Math.max(0, opt.sliceBytes ?? SLICE_BYTES)
+  const SLICE_MAX = SLICE * (SLICE_MAX_BYTES / SLICE_BYTES)
   const modifyMax = opt.modifyMax ?? MODIFY_MAX
   const svc = (): CrmFilesService => {
     const s = service()
@@ -227,6 +241,8 @@ export function createCrmFsHandler(service: () => CrmFilesService | null, opt: C
   // ---- the read-ahead cache ----
   const blocks = new Map<string, Promise<Buffer>>() // insertion order = age
   const keyOf = (n: CrmNode, i: number) => `${n.id}|${n.modifiedAt ?? ''}|${n.size ?? ''}|${i}`
+  /** F-451 step 5: the first slice of a block that is being fetched (by the block's key, so by the file's version too). At most one per block; gone when its block has landed or failed, or the slice failed. */
+  const slices = new Map<string, { w0: number; w1: number; p: Promise<Buffer> }>()
   function block(n: CrmNode, i: number): Promise<Buffer> {
     const k = keyOf(n, i)
     const had = blocks.get(k)
@@ -241,8 +257,36 @@ export function createCrmFsHandler(service: () => CrmFilesService | null, opt: C
     const p = svc().fileBytes(n.id, start, len)
     blocks.set(k, p)
     p.catch(() => blocks.delete(k)) // a failed fetch is not kept
+    const dropSlice = () => void slices.delete(k) // the block has landed (or failed): it answers from now on
+    p.then(dropSlice, dropSlice)
     while (blocks.size > MAX) blocks.delete(blocks.keys().next().value as string)
     return p
+  }
+
+  /**
+   * F-451 step 5: the first slice that answers a read in block `i` of `n` for the bytes [at, upto) (upto is inside the block). An existing slice that holds them; else, when THIS read is the one that starts the block's
+   * fetch (the block is not on its way, nor kept: a block fetched ahead, or still arriving, is not given a second request), a new one: a ranged read of the SLICE-sized pieces that hold them, asked BEFORE the block's own
+   * request. A block no longer than a slice, or a read that needs more than SLICE_MAX of it, has none (the block alone, as before).
+   * Each slice is a fileBytes call like any other: the CRM's yes comes before its bytes, a refusal reads nothing (the block's own call is refused the same), the key carries the file's version.
+   */
+  function sliceFor(n: CrmNode, i: number, at: number, upto: number): { w0: number; p: Promise<Buffer> } | null {
+    if (SLICE <= 0) return null
+    const k = keyOf(n, i)
+    const had = slices.get(k)
+    if (had && had.w0 <= at && upto <= had.w1) return had
+    if (blocks.has(k)) return null
+    const start = i * BLOCK
+    const blockEnd = Math.min(n.size ?? 0, start + BLOCK)
+    const w0 = start + Math.floor((at - start) / SLICE) * SLICE
+    const w1 = Math.min(blockEnd, w0 + Math.ceil((upto - w0) / SLICE) * SLICE)
+    // (a block no longer than a slice, or a read that needs most of its block, makes a window as long as the block: that is the block alone)
+    if (w1 - w0 > SLICE_MAX || w1 - w0 >= blockEnd - start) return null
+    const s = { w0, w1, p: svc().fileBytes(n.id, w0, w1 - w0) }
+    slices.set(k, s)
+    s.p.catch(() => {
+      if (slices.get(k) === s) slices.delete(k) // a failed slice is not kept
+    })
+    return s
   }
 
   /** Bytes [offset, offset+length) of a local file (a staging file or a kept copy). */
@@ -713,9 +757,28 @@ export function createCrmFsHandler(service: () => CrmFilesService | null, opt: C
       const i = Math.floor(at / BLOCK)
       // in order: the next block is on its way before it is asked for
       if ((i + 1) * BLOCK < size && blocks.has(keyOf(node, i - 1))) void block(node, i + 1).catch(() => undefined)
-      const b = await block(node, i)
-      const from = at - i * BLOCK
-      const take = Math.min(b.length - from, end - at)
+      const upto = Math.min(end, (i + 1) * BLOCK)
+      // F-451 step 5: the first slice (asked first, when this read starts the block's fetch), then the block's own fetch; the read is answered by the slice when it holds what is needed, else by the block
+      const sl = sliceFor(node, i, at, upto)
+      const whole = block(node, i)
+      let b: Buffer | null = null
+      let base = i * BLOCK
+      if (sl) {
+        // a slice that gave no answer (the CRM not answering, a network failure): the block answers, or fails the read as it always did. A REFUSAL of the slice (Google's "harmful", a 403, the app signed out ...) stands:
+        // the read fails with it, whatever the block beside it will say
+        b = await sl.p.catch((e: unknown) => {
+          if (e instanceof CrmFilesError && e.code !== 'crm-down') throw e
+          return null
+        })
+        base = sl.w0
+        if (b && b.length < upto - base) b = null // a short slice is not trusted: the block says what it says
+      }
+      if (!b) {
+        b = await whole
+        base = i * BLOCK
+      }
+      const from = at - base
+      const take = Math.min(b.length - from, upto - at)
       if (take <= 0) throw new Error('the CRM sent less than it said')
       b.copy(out, at - offset, from, from + take)
       at += take
@@ -725,6 +788,7 @@ export function createCrmFsHandler(service: () => CrmFilesService | null, opt: C
 
   return {
     heldBlocks: () => blocks.size,
+    heldSlices: () => slices.size,
     writes,
     sessions: () => [...sessions.values()].map(s => ({ name: s.name, size: s.size, handles: s.handles, dirty: s.dirty, fresh: s.fresh })),
 

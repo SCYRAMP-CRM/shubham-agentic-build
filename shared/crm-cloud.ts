@@ -117,7 +117,9 @@ export interface CrmCloudStatus {
   /** The app stopped while the folder was served (a hard stop or a fault): when, and whether it was started again by itself (once) or waits for the button. */
   crash: { at: string; retried: boolean } | null
   /** The last pass that made the folder match the CRM (phase 2 adds what went up: sent, moved or renamed here and followed by the CRM, kept beside, put back, sends that failed). */
-  lastPass: { at: string; ms: number; created: number; updated: number; moved: number; removed: number; failed: number; sent?: number; movedHere?: number; keptBeside?: number; putBack?: number; sendFailed?: number } | null
+  lastPass: { at: string; ms: number; created: number; updated: number; moved: number; removed: number; failed: number; sent?: number; movedHere?: number; keptBeside?: number; putBack?: number; sendFailed?: number; /** F-451 step 0: where the pass's milliseconds went (scan, tree, up, plan, make, pins, finish, rest) and the CRM calls it made by route ("GET org/projects": 1). */ phases?: Record<string, number>; crmCalls?: Record<string, number> } | null
+  /** F-451 step 0: how many passes were started, ended and failed since the app started, and how many of them did nothing (quiet). Optional: a host without it says none. */
+  passes?: { started: number; finished: number; failed: number; quiet: number }
   /** The last failures (downloads, keep / free up), newest first, at most 20. */
   errors: { name: string; error: string; at: string }[]
   /** Notes the person should see (a file kept because its folder is kept, files changed here that stay on this PC for now). At most 20. */

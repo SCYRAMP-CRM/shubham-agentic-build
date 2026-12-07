@@ -239,8 +239,12 @@ import { HISTORY_WORDS, type HistoryCode } from '../../shared/goal-history.ts'
 import { NOTE_WORDS, checkGoalNote, type NoteCode } from '../../shared/goal-note.ts'
 import { checkOrderIds } from '../../shared/floor-goal-order.ts'
 import { GoalOrderError, createGoalOrder } from './floor-goal-order.ts'
-import { NOTES_WORDS, NOTE_ID_RE, NOTE_REQUEST_ID_RE } from '../../shared/floor-notes.ts'
+import { AGENT_NOTE_WORDS, NOTES_WORDS, NOTE_ID_RE, NOTE_REQUEST_ID_RE } from '../../shared/floor-notes.ts'
 import { FloorNotesError, createFloorNotes } from './floor-notes.ts'
+import { markedHuman, memberHumanRoute, memberSenderRoute } from './member-human.ts'
+import { PROMPT_ID_RE, PROMPT_STATUS_WORDS, PROMPTS_WORDS, createStatusGate } from '../../shared/prompts.ts'
+import { importChats, readImportRows } from './prompts-import.ts'
+import { PromptsError, createPrompts } from './prompts.ts'
 import { createReminders } from './reminders.ts'
 import { createAgentTasks } from './agent-tasks.ts'
 import { createAgentMemory } from './agent-memory.ts'
@@ -375,6 +379,9 @@ const NEEDS_SERVER = new Set([
   'crm_goal_update',
   'goal_progress',
   'goal_wait',
+  // F-453: the prompts and the floor notes live in the Server's own files.
+  'prompt_status',
+  'floor_note_add',
   'crm_scopes',
   'crm_board',
   'crm_catalog',
@@ -410,6 +417,9 @@ const ADMIN_TOOLS = new Set([
   'crm_goal_update',
   'goal_progress',
   'goal_wait',
+  // F-453: the owner's chats only (a staff or person's Assistant never writes on a floor's prompts or notes).
+  'prompt_status',
+  'floor_note_add',
   'crm_scopes',
   'crm_board',
   'crm_catalog',
@@ -1383,6 +1393,12 @@ export function createAgentic(o: AgenticOptions): Agentic {
   const goalOrder = createGoalOrder({ dir: o.dir, log: o.log, ...(o.goalOrderTest?.readText ? { readText: o.goalOrderTest.readText } : {}) })
   // F-447 (his: notes in the goals curtain, written only by a person): a floor's notes, in the app's own file (floor-notes.json). Only the four floor-notes routes below call it; no tool, chat or other module does.
   const floorNotes = createFloorNotes({ dir: o.dir, log: o.log, ...(o.floorNotesTest?.readText ? { readText: o.floorNotesTest.readText } : {}) })
+  // F-453 (his: a Prompts tab beside Goals and Floor notes): what a PERSON sent to a chat of a floor, and the status lines the chat's agent wrote about it (its own small file in the state folder, named only in prompts.ts). Only the capture at the three human send routes, the chat-state hook, the one agent tool
+  // that writes a status line and the human-only routes below call it; a test pins that no other path makes, edits or deletes a prompt.
+  const prompts = createPrompts({ dir: o.dir, log: o.log })
+  /** F-453: how often an agent may write a status line, and add a note (the app's own brake, like the goals' progress gate). */
+  const promptStatusGate = createStatusGate()
+  const agentNoteGate = createStatusGate({ minGapMs: 10_000, hourlyMax: 30 })
   // F-361: where each goal has reached (one cleaned line per goal, in the module's own file). Written only by the goal_progress case and the crm_goal_update stamp of toolFor, read only by GET /floors/:id/goal-progress; a
   // change tells the first owner's pages with a text-free poke on the events socket (eventFor lets it go to the first owner and nobody else).
   const tellPagesAboutGoals = (floorId: string) => emit({ t: 'goal-progress', floorId })
@@ -2260,7 +2276,11 @@ export function createAgentic(o: AgenticOptions): Agentic {
       // and lets go. (When the agent itself stops, the chat host keeps its chats going and nothing ends here.) Fix round 3: not while this agent
       // holds no link to the chat host (before its first take-over, or from a lost link until it is back): the pool's chats end then (-1) because
       // the LINK went, and the host may still run them (link.ts takes the same processes over) or they are reopened and told to carry on.
-      if (!(o.chatHost && !hostAdopted)) spokenChatEnded(e.sessionId)
+      if (!(o.chatHost && !hostAdopted)) {
+        spokenChatEnded(e.sessionId)
+        // F-453: the chip "Chat stopped" on its open prompts (never the list)
+        promptChatEnded(e.sessionId)
+      }
     },
     toolsUrl: () => `${o.apiUrl()}${AGENTIC_PREFIX}/mcp`,
     mcpConfig,
@@ -3619,6 +3639,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
       if (!isObject(raw) || subs.get(from.id) !== stream) return
       if ((raw.t === 'hello' || raw.t === 'live') && isObject(raw.live)) {
         const live = Object.fromEntries(Object.entries(raw.live).filter((e): e is [string, ChatState] => typeof e[1] === 'string' && validMirrorSid(e[0]) && (!controlPinnedPc(e[0]) || controlPinnedPc(e[0]) === from.id)))
+        const wasLive = remote.get(from.id)?.live
         remote.set(from.id, { name: from.name, live })
         // F-221 (fix round 3): the chats that left its pool with its lost chat host link: they may still run there (taken over again when that link
         // is back), so they are not let go (its spoken order holds while the chat is away: awayChat). That PC lets them go itself once it knows.
@@ -3629,6 +3650,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
         if (raw.adopting !== true) for (const [sid, h] of held) if (h.holder === from.id && !live[sid] && !reconnecting.has(sid) && Date.now() - h.heldAt > LEASE_GRACE_MS) release(sid, from)
         // F-221 (T4 phase 2): what its chats are seen doing, for a residual hold on one of them.
         sawChats(live)
+        // F-453: a chat of that PC that its report no longer holds (it stopped there; not one that only left its pool with a lost chat host link, nor a report made before its take-over settled)
+        if (wasLive && raw.adopting !== true) for (const sid of Object.keys(wasLive)) if (!live[sid] && !reconnecting.has(sid)) promptChatEnded(sid)
         emitWhere()
         pushState()
       }
@@ -5323,6 +5346,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
   }
   sawChats = states => {
     for (const sid of residual.held().keys()) if (states[sid] !== undefined) residual.saw(sid, states[sid], residualSeen(sid))
+    // F-453: the same levels as chips on the prompts of those chats (after the voice holds above, which are not touched)
+    promptChips(states)
   }
   const spokenLatch = createSpokenLatch({ orders: () => orders.list(), residual: () => residual.held() })
   // F-221 (ob98a, T4): the latch mirrored into talk-latch/<session> for the voice lock below the model (latch-hook.ts reads it): rebuilt from the
@@ -7012,6 +7037,186 @@ export function createAgentic(o: AgenticOptions): Agentic {
     }
   }
 
+  // ---- F-453: prompts ----
+  /** The person behind a human send, or null: a signed-in person on this app's own page (requireCrmHuman refuses a chat's key), or the person a paired member PC's page checked itself (memberSenders). Never throws. */
+  function promptAuthor(r: MountRequest | undefined): { id: string; name: string } | null {
+    if (!r) return null
+    try {
+      const member = r.caller !== undefined && memberSenders.has(r.caller)
+      const person = promptPerson(member ? r.caller : requireCrmHuman(o.auth, r))
+      // a paired member PC sends the person's name along with the id: the name shown is the one this hub's own directory has for that id (the id decides who it is; a name from a modified member is never shown), the member's own only when the hub does not know the person
+      if (member && person) return { id: person.id, name: o.auth?.directory().find(u => u.id.toLowerCase() === person.id)?.name || person.name }
+      return person
+    } catch {
+      return null
+    }
+  }
+  const promptPerson = (c: Caller | undefined | null): { id: string; name: string } | null => (c?.person?.id ? { id: c.person.id, name: c.person.name || c.person.username || '' } : null)
+  interface PromptHandle {
+    sent(sid?: string): void
+    failed(e: unknown): void
+  }
+  const noPrompt: PromptHandle = { sent() {}, failed() {} }
+  /**
+   * A person's send, recorded as a prompt in To execute, BEFORE it is delivered: Enter still sends at once and nothing here can hold it, change it or fail it (a throw while recording is a log line and the send goes on). `sent` and `failed` say how
+   * the delivery ended (sayTo's own onSent, and the code of its refusal). Called at the three human routes only (say, send-as-me, say-direct) and only with a person (promptAuthor): a chat's key, the open app and a machine record nothing. Not for a chat that is a person's own Assistant or the Orchestrator.
+   */
+  function capturePrompt(floorId: string, agentId: string, author: { id: string; name: string } | null, body: string, via: 'chat-box' | 'send-as-me' | 'direct', messageId: string | null): PromptHandle {
+    if (!author) return noPrompt
+    try {
+      const floorHere = floorOf(floorId)
+      const agent = agentOf(floorHere, agentId)
+      // The Lead's ruling of 7 Dec: what a person types into HIS OWN Assistant chat (a person's own Assistant, or the Orchestrator) is not a prompt of the floor's list: floor chats only. The first owner's Assistant-relayed orders are P1b (via 'assistant').
+      if (isPersonAssistant(agent) || isOrchestratorAgent(floorHere.name, agent)) return noPrompt
+      const { prompt } = prompts.capture({ floorId, agentId, agentName: agent.name, author, via, messageId, text: body })
+      const mark = (outcome: 'sent' | 'not-delivered' | 'not-confirmed', sid?: string) => {
+        const st = sid ? whereAll()[sid]?.state : undefined
+        prompts.delivery(floorId, prompt.id, outcome, st === 'running' || st === 'question' ? st : undefined)
+      }
+      return {
+        sent: sid => mark('sent', sid),
+        failed: e => {
+          const code = isObject(e) && typeof e.code === 'string' ? e.code : ''
+          mark(code === 'delivery-unconfirmed' || code === 'delivery-pending' ? 'not-confirmed' : 'not-delivered')
+        },
+      }
+    } catch {
+      log?.warn(`a prompt was not recorded: floor ${floorId.slice(0, 64)}`)
+      return noPrompt
+    }
+  }
+  /** What the chats are seen doing, as chips on their prompts (never the list). After the voice holds, in its own try: the chips are a convenience and never the chat's business. */
+  function promptChips(states: Readonly<Record<string, ChatState>>) {
+    try {
+      if (!prompts.anyWatching()) return
+      for (const [sid, st] of Object.entries(states)) {
+        const at = bySession(sid)
+        if (at) prompts.chatEvent(at.floor.id, at.agent.id, st)
+      }
+    } catch {
+      // never the chat's business
+    }
+  }
+  function promptChatEnded(sid: string) {
+    try {
+      if (!prompts.anyWatching()) return
+      const at = bySession(sid)
+      if (at) prompts.chatEvent(at.floor.id, at.agent.id, 'ended')
+    } catch {
+      // never the chat's business
+    }
+  }
+
+  /**
+   * F-453: the routes of a floor's prompts (list, mark done, reopen, delete). The first owner's own page only, in this order and every step BEFORE the prompts file is read or written: a chat's key and every non-person are refused (humanOnly), every
+   * administrator who is not the first owner by id (firstOwnerOnly), a floor id that is not well formed or not a floor of this app (404), a prompt id that is not a prompt id (404). Agents have NO route here: what an agent writes is a status line,
+   * through its own tool, never through these. A damaged file is never written over (503). The log lines are a floor id and a count.
+   */
+  function promptsGate(r: MountRequest, floorId: string, promptId?: string) {
+    humanOnly(r)
+    firstOwnerOnly(callerOf(r), `${r.method} ${AGENT_API_PREFIX}${AGENTIC_PREFIX}${r.rest}`)
+    if (!LINK_ID_RE.test(floorId)) throw apiError(404, 'No such floor')
+    floorOf(floorId)
+    if (promptId !== undefined && !PROMPT_ID_RE.test(promptId)) throw Object.assign(apiError(404, PROMPTS_WORDS.missing), { code: 'prompt-missing' })
+  }
+  function promptsFailed(e: unknown): never {
+    if (e instanceof PromptsError) {
+      if (e.kind === 'missing') throw Object.assign(apiError(404, PROMPTS_WORDS.missing), { code: 'prompt-missing' })
+      if (e.kind === 'unreadable') throw Object.assign(apiError(503, PROMPTS_WORDS.unreadable), { code: 'prompts-read' })
+    }
+    throw Object.assign(apiError(503, PROMPTS_WORDS.write), { code: 'prompts-write' })
+  }
+  const promptsNoBody = (r: MountRequest) => {
+    if (r.body !== undefined && r.body !== null && !(isObject(r.body) && Object.keys(r.body).length === 0)) throw Object.assign(apiError(400, PROMPTS_WORDS.request), { code: 'prompts-request' })
+  }
+  /**
+   * F-453 (his: "Import earlier prompts from this floor's chats"): the human-only import of old prompts, in two steps. The PREVIEW reads what this machine holds of the floor's chats and answers COUNTS, chat names and dates only (never a word of a prompt);
+   * the IMPORT reads again and adds only if the number of new prompts is still the one the preview showed (`expect`), else 409 `prompts-import-stale` and nothing is written. Floor-scoped, idempotent (a row's own id is its key), the rows are marked
+   * imported with no person and go into Executed. One at a time. Nothing is sent to an agent and no model is called.
+   */
+  let promptsImporting = false
+  async function promptsImportRows(floorId: string) {
+    const chats = importChats(floorOf(floorId), { engineOf: engineFor, isHere: pc => !pc || pc === self().id })
+    try {
+      return await readImportRows(chats, sid => claudeTranscript(sid, projectsDir))
+    } catch {
+      // the reader failing is a READ failure (its own fixed words), never the write sentence
+      throw Object.assign(apiError(503, PROMPTS_WORDS.importRead), { code: 'prompts-import-read' })
+    }
+  }
+  async function promptsImportPreview(r: MountRequest, floorId: string) {
+    promptsGate(r, floorId)
+    promptsNoBody(r)
+    if (promptsImporting) throw Object.assign(apiError(429, PROMPTS_WORDS.busy), { code: 'prompts-busy' })
+    promptsImporting = true
+    try {
+      const { rows, notRead } = await promptsImportRows(floorId)
+      const { noRoom, ...preview } = prompts.importPreview(floorId, rows)
+      log?.info(`prompts import preview: floor ${floorId.slice(0, 64)}, ${preview.fresh} new`)
+      return { ...preview, notRead: { ...notRead, noRoom } }
+    } catch (e) {
+      if (isObject(e) && e.code === 'prompts-import-read') throw e
+      return promptsFailed(e)
+    } finally {
+      promptsImporting = false
+    }
+  }
+  async function promptsImportRun(r: MountRequest, floorId: string) {
+    promptsGate(r, floorId)
+    const body = r.body
+    if (!isObject(body) || Object.keys(body).length !== 1 || typeof body.expect !== 'number' || !Number.isSafeInteger(body.expect) || body.expect < 0) throw Object.assign(apiError(400, PROMPTS_WORDS.request), { code: 'prompts-request' })
+    if (promptsImporting) throw Object.assign(apiError(429, PROMPTS_WORDS.busy), { code: 'prompts-busy' })
+    promptsImporting = true
+    try {
+      const { rows } = await promptsImportRows(floorId)
+      if (prompts.importPreview(floorId, rows).fresh !== body.expect) throw Object.assign(apiError(409, PROMPTS_WORDS.imported), { code: 'prompts-import-stale' })
+      const done = prompts.importRun(floorId, rows)
+      log?.info(`prompts imported: floor ${floorId.slice(0, 64)}, ${done.added} added, ${done.already} already there`)
+      return { ok: true, added: done.added, already: done.already }
+    } catch (e) {
+      if (isObject(e) && (e.code === 'prompts-import-stale' || e.code === 'prompts-import-read')) throw e
+      return promptsFailed(e)
+    } finally {
+      promptsImporting = false
+    }
+  }
+  function promptsList(r: MountRequest, floorId: string) {
+    promptsGate(r, floorId)
+    try {
+      return prompts.list(floorId)
+    } catch (e) {
+      return promptsFailed(e)
+    }
+  }
+  function promptDone(r: MountRequest, floorId: string, promptId: string) {
+    promptsGate(r, floorId, promptId)
+    promptsNoBody(r)
+    try {
+      return { ok: true, prompt: prompts.done(floorId, promptId) }
+    } catch (e) {
+      return promptsFailed(e)
+    }
+  }
+  function promptReopen(r: MountRequest, floorId: string, promptId: string) {
+    promptsGate(r, floorId, promptId)
+    promptsNoBody(r)
+    try {
+      return { ok: true, prompt: prompts.reopen(floorId, promptId) }
+    } catch (e) {
+      return promptsFailed(e)
+    }
+  }
+  function promptDelete(r: MountRequest, floorId: string, promptId: string) {
+    promptsGate(r, floorId, promptId)
+    promptsNoBody(r)
+    try {
+      prompts.remove(floorId, promptId)
+      return { ok: true }
+    } catch (e) {
+      return promptsFailed(e)
+    }
+  }
+
   /**
    * F-447 (his: "notes in the chat windows ... only written by human for tracking each floor"): the four routes of a floor's notes (GET the list, POST a note, PATCH its text, DELETE it). The first owner's own page only. In this order, and
    * every step BEFORE the notes file is read or written: a chat's key and every non-person are refused (humanOnly), every administrator who is not the first owner by id (firstOwnerOnly), a floor id that is not well formed or not a floor of this
@@ -7033,6 +7238,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
       case 'full-all': throw Object.assign(apiError(409, NOTES_WORDS.fullAll), { code: 'floor-notes-full' })
       case 'big': throw Object.assign(apiError(409, NOTES_WORDS.big), { code: 'floor-notes-full' })
       case 'missing': throw Object.assign(apiError(404, NOTES_WORDS.missing), { code: 'floor-note-missing' })
+      case 'agent-note': throw Object.assign(apiError(403, NOTES_WORDS.agentNote), { code: 'floor-note-agent' })
       case 'unreadable': throw Object.assign(apiError(503, NOTES_WORDS.unreadable), { code: 'floor-notes-read' })
       default: throw Object.assign(apiError(503, NOTES_WORDS.write), { code: 'floor-notes-write' })
     }
@@ -8576,6 +8782,51 @@ export function createAgentic(o: AgenticOptions): Agentic {
         if (done !== 'ok' && done !== 'same') throw apiError(WAIT_STATUS[done], WAIT_WORDS[done])
         return json({ ok: true, note: WAIT_OK_WORDS })
       }
+      // F-453: this agent writes a STATUS LINE on a prompt of ITS OWN chat (the floor and the agent are the calling chat's, never an argument). It can add a status and nothing else: prompts.agentStatus has no way to make, edit or delete a prompt, or to
+      // move a row out of Executed; the answer repeats no word of the prompt or of the line, only its number and the time it was sent.
+      case 'prompt_status': {
+        // the gate is per PROMPT: with no number, the prompt the line would land on (the oldest open one), so a chat that finishes A and then B in a minute is not braked on B
+        let hit: number | null = typeof args.n === 'number' ? args.n : null
+        if (hit === null) {
+          try {
+            hit = prompts.statusTarget(floor.id, agent.id)
+          } catch {
+            hit = null
+          }
+        }
+        const key = `${floor.id}/${hit ?? 'none'}`
+        const brake = promptStatusGate.allow(agent.id, key)
+        if (brake !== null) throw apiError(429, brake === 'too-soon' ? PROMPT_STATUS_WORDS.tooSoon : PROMPT_STATUS_WORDS.hourly)
+        try {
+          const done = prompts.agentStatus(floor.id, agent.id, args.state, args.line, args.n)
+          promptStatusGate.record(agent.id, key)
+          return json({ ok: true, prompt: `#${done.prompt.n}`, sent: done.prompt.at.slice(11, 16) + ' UTC', list: done.prompt.list === 'done' ? 'Executed' : 'To execute', note: PROMPT_STATUS_WORDS.ok })
+        } catch (e) {
+          if (!(e instanceof PromptsError)) throw apiError(503, PROMPT_STATUS_WORDS.write)
+          switch (e.kind) {
+            case 'bad-state': throw apiError(400, PROMPT_STATUS_WORDS.badState)
+            case 'bad-line': throw apiError(400, PROMPT_STATUS_WORDS.badLine)
+            case 'none': throw apiError(404, PROMPT_STATUS_WORDS.none)
+            case 'not-yours': throw apiError(403, PROMPT_STATUS_WORDS.notYours)
+            case 'unreadable': throw apiError(503, PROMPT_STATUS_WORDS.unreadable)
+            default: throw apiError(503, PROMPT_STATUS_WORDS.write)
+          }
+        }
+      }
+      // F-453 (his: "the MCP should have the ability to put it in the notes"): ONE note, for this chat's own floor, append only, marked as this agent's (floorNotes.addAgent). It can neither edit, delete nor read a note; the answer repeats no word of it.
+      case 'floor_note_add': {
+        const brake = agentNoteGate.allow(agent.id, 'note')
+        if (brake !== null) throw apiError(429, brake === 'too-soon' ? AGENT_NOTE_WORDS.tooSoon : AGENT_NOTE_WORDS.hourly)
+        try {
+          floorNotes.addAgent(floor.id, args.text, { id: agent.id, name: agent.name })
+          agentNoteGate.record(agent.id, 'note')
+          return json({ ok: true, note: AGENT_NOTE_WORDS.ok })
+        } catch (e) {
+          if (e instanceof FloorNotesError && e.kind === 'bad') throw apiError(400, AGENT_NOTE_WORDS.bad)
+          if (e instanceof FloorNotesError && e.kind === 'unreadable') throw apiError(503, AGENT_NOTE_WORDS.unreadable)
+          throw apiError(503, AGENT_NOTE_WORDS.write)
+        }
+      }
       // The rest of the CRM, read only (crm-reads.ts): the boards, one board's cards, what the CRM has, and any of it that may be read.
       case 'crm_scopes':
         return crmReads.scopes(args)
@@ -9299,7 +9550,11 @@ export function createAgentic(o: AgenticOptions): Agentic {
   // F-076: approvals and send-as-me. Human-only: these routes take the page's own request; a request that carries
   // a chat's key (what an agent's tools use) is refused here, and no MCP tool answers a prompt or sends as the person.
 
-  function humanOnly(r: MountRequest) { r.caller = requireCrmHuman(o.auth, r) }
+  /** F-447 on a member PC: a frame a member PC passed on as its page's signed-in person (see member-human.ts): fromMember marks its caller, and only for a route of that list. Nothing else is ever in this set. */
+  const memberHumans = new WeakSet<object>()
+  /** F-453: the callers of a typed send a paired member PC's page checked itself (member-human.ts memberSenderRoute). Read by promptAuthor() only. */
+  const memberSenders = new WeakSet<object>()
+  function humanOnly(r: MountRequest) { r.caller = markedHuman(memberHumans, r.caller) ? r.caller : requireCrmHuman(o.auth, r) }
   const byOf = (r: MountRequest) => `the app (${String(r.headers['user-agent'] ?? 'a browser').replace(/\s+/g, ' ').slice(0, 90)})`
   const promptActions = createPromptActions()
   const promptEpoch = randomUUID()
@@ -9832,12 +10087,23 @@ export function createAgentic(o: AgenticOptions): Agentic {
       catch { return false }
     }
     const floor = floorOf(req.floorId)
-    const r = await sayTo(req.floorId, req.agentId, body, sayIntent(raw), rq?.caller ?? OPEN, sid => {
-      const w = whereAll()[sid]
-      approvalLog.add({ kind: 'send', floor: floor.name, agent: at.name, pc: w?.name ?? self().name, sessionId: sid, detail: body, by })
-      if (typeof req.card === 'string') prepared.delete(req.card)
-      log?.info(`sent as the person to ${at.name} on ${floor.name}`)
-    }, humanAuthority)
+    const intent = sayIntent(raw)
+    // F-453: a tapped Send-as-me is a person's send too: a prompt in To execute, by the person who tapped (never the Assistant that proposed it).
+    const prompt = capturePrompt(req.floorId, req.agentId, promptPerson(person), body, 'send-as-me', intent.messageId ?? null)
+    let r: SayAnswer
+    try {
+      r = await sayTo(req.floorId, req.agentId, body, intent, rq?.caller ?? OPEN, sid => {
+        const w = whereAll()[sid]
+        approvalLog.add({ kind: 'send', floor: floor.name, agent: at.name, pc: w?.name ?? self().name, sessionId: sid, detail: body, by })
+        if (typeof req.card === 'string') prepared.delete(req.card)
+        log?.info(`sent as the person to ${at.name} on ${floor.name}`)
+        prompt.sent(sid)
+      }, humanAuthority)
+    } catch (e) {
+      prompt.failed(e)
+      throw e
+    }
+    prompt.sent()
     return { ...r, agent: at.name, floor: floor.name }
   }
 
@@ -10530,6 +10796,13 @@ export function createAgentic(o: AgenticOptions): Agentic {
     ['POST', /^\/floors\/([^/]+)\/floor-notes$/, ([floorId], r) => floorNoteAdd(r, floorId)],
     ['PATCH', /^\/floors\/([^/]+)\/floor-notes\/([^/]+)$/, ([floorId, noteId], r) => floorNoteEdit(r, floorId, noteId)],
     ['DELETE', /^\/floors\/([^/]+)\/floor-notes\/([^/]+)$/, ([floorId, noteId], r) => floorNoteDelete(r, floorId, noteId)],
+    // F-453: a floor's prompts (the first owner's page only, human-only): the list, mark done, reopen, delete.
+    ['GET', /^\/floors\/([^/]+)\/prompts$/, ([floorId], r) => promptsList(r, floorId)],
+    ['POST', /^\/floors\/([^/]+)\/prompts\/import-preview$/, ([floorId], r) => promptsImportPreview(r, floorId)],
+    ['POST', /^\/floors\/([^/]+)\/prompts\/import$/, ([floorId], r) => promptsImportRun(r, floorId)],
+    ['POST', /^\/floors\/([^/]+)\/prompts\/([^/]+)\/done$/, ([floorId, promptId], r) => promptDone(r, floorId, promptId)],
+    ['POST', /^\/floors\/([^/]+)\/prompts\/([^/]+)\/reopen$/, ([floorId, promptId], r) => promptReopen(r, floorId, promptId)],
+    ['DELETE', /^\/floors\/([^/]+)\/prompts\/([^/]+)$/, ([floorId, promptId], r) => promptDelete(r, floorId, promptId)],
     // F-343 (his "yes please do it"): a goal added by hand in a floor's goals curtain. The owner's page only; every check comes before the CRM is called (addGoalByHand); the ONE other caller of crmGoals.add is the chat tool.
     ['POST', /^\/floors\/([^/]+)\/goals$/, ([floorId], r) => addGoalByHand(r, floorId)],
     // F-344b (his "add edit goals also"; "the view history button also with each task"): a goal changed by hand, and a goal's history read. The owner's page only; every check comes before the CRM is called; the history route only ever reads.
@@ -11245,7 +11518,13 @@ export function createAgentic(o: AgenticOptions): Agentic {
           access.deny(callerOf(r), `POST say`, a.sessionId)
           throw authError(403, 'That chat is not running, and only its owner can start it.', 'not-yours')
         }
-        return sayTo(id, agentId, body, sayIntent(r.body), callerOf(r))
+        const intent = sayIntent(r.body)
+        // F-453: a person's typed send is a prompt, listed in To execute as it goes (a chat's key, the open app and a machine record nothing). Recording can never hold, change or fail the send.
+        const prompt = capturePrompt(id, agentId, promptAuthor(r), body, 'chat-box', intent.messageId ?? null)
+        return sayTo(id, agentId, body, intent, callerOf(r), sid => prompt.sent(sid)).then(
+          answer => (prompt.sent(), answer),
+          e => { prompt.failed(e); throw e },
+        )
       },
     ],
     [
@@ -11269,7 +11548,20 @@ export function createAgentic(o: AgenticOptions): Agentic {
         if (!live) throw refuse(409, 'not-running', "This chat isn't running. Resume it first: a direct send never starts one. Nothing was typed.")
         if (switchFences.blocked(expected)) throw refuse(409, 'switch-in-progress', 'This chat is changing engines. Nothing was typed.')
         log?.info(`chat ${expected.slice(0, 8)}: direct send without a delivery check (${caller.person ? `person ${caller.person.id}` : 'app'})`)
-        if (!(await typeInto({ sessionId: expected, id: live.id }, body, { human: true, confirmed: false, caller }))) throw refuse(409, 'direct-not-typed', 'The terminal could not take the message (it is asking a question, has a send in progress, or is gone). Nothing was confirmed.')
+        // F-453: the old direct send is a person's send too (no receipt here: typed is "Sent", not typed is "Not delivered")
+        const prompt = capturePrompt(id, agentId, promptAuthor(r), body, 'direct', null)
+        let typed = false
+        try {
+          typed = await typeInto({ sessionId: expected, id: live.id }, body, { human: true, confirmed: false, caller })
+        } catch (e) {
+          prompt.failed(e)
+          throw e
+        }
+        if (!typed) {
+          prompt.failed(null)
+          throw refuse(409, 'direct-not-typed', 'The terminal could not take the message (it is asking a question, has a send in progress, or is gone). Nothing was confirmed.')
+        }
+        prompt.sent(expected)
         return { ok: true, sent: true }
       },
     ],
@@ -11694,6 +11986,10 @@ export function createAgentic(o: AgenticOptions): Agentic {
   /** A member's change, passed to the hub; its own folder for a floor becomes `folderFor` (checked here, where it is). */
   async function toHub(r: MountRequest, timeoutMs?: number): Promise<unknown> {
     if (/^\/(?:approvals|send-as-me|auto-update)(?:\/|$)/.test(r.rest)) { requireCrmHuman(o.auth, r); throw Object.assign(apiError(409, 'Sign in on the Server page for this action.'), { code: 'hub-sign-in-required', hubOrigin: null }) }
+    // F-447 on a member PC: a route on the short list of member-human.ts needs the person's own CRM session: checked HERE, on the PC their page signed in on (a chat's key or a page nobody signed in on is refused before anything is passed on).
+    const human = memberHumanRoute(r.method, r.rest) ? requireCrmHuman(o.auth, r) : null
+    // F-453: a person's typed send (say, say-direct) also says whether THIS page signed in a person (a chat's key does not pass); it never refuses here: a chat acting for its owner is passed on as ever.
+    const sender = human === null && memberSenderRoute(r.method, r.rest) ? (() => { try { return requireCrmHuman(o.auth, r) } catch { return null } })() : null
     const link = needHub()
     let body = r.body
     if (r.method === 'PATCH' && /^\/floors\/[^/]+$/.test(r.rest) && isObject(body) && body.codeDir !== undefined) {
@@ -11701,7 +11997,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
       if (typeof codeDir === 'string' && codeDir.trim()) checkFolder(codeDir)
       body = { ...rest, folderFor: { id: self().id, dir: typeof codeDir === 'string' && codeDir.trim() ? codeDir.trim() : null } }
     }
-    const value = await request<unknown>(link, 'http', { method: r.method, rest: r.rest, query: r.query.toString(), body, by: callerOf(r).person }, timeoutMs)
+    const value = await request<unknown>(link, 'http', { method: r.method, rest: r.rest, query: r.query.toString(), body, by: (human ?? sender ?? callerOf(r)).person, ...(human || sender ? { human: true } : {}) }, timeoutMs)
     // What the hub answers about a floor is in the next state push too; it is on screen now.
     const floor = isObject(value) && isObject(value.floor) ? (value.floor as unknown as Floor) : null
     if (!floor) return value
@@ -11724,6 +12020,13 @@ export function createAgentic(o: AgenticOptions): Agentic {
     const caller: Caller = by
       ? { person: { id, username: String(by.username ?? '').slice(0, 80), name: String(by.name ?? '').slice(0, 120), canSeeAll: (o.auth?.admins() ?? []).includes(id) }, via: 'local', sid: null }
       : OPEN
+    // F-447 on a member PC: the member checked its page's CRM session itself and says so. Honoured only for a route of member-human.ts (the exact method and path), only from a paired member link (as the human-input grants are), and only for a person
+    // (never the open app). Who the person is still decides at the handler (firstOwnerOnly).
+    if (raw.human === true && by && team?.member(from.id)) {
+      if (memberHumanRoute(raw.method, raw.rest)) memberHumans.add(caller)
+      // F-453: a person's typed send from that PC's page: a prompt is recorded for it (memberSenders, read only by promptAuthor: it never makes a request human for humanOnly)
+      else if (memberSenderRoute(raw.method, raw.rest)) memberSenders.add(caller)
+    }
     return route({ method: raw.method, rest: raw.rest, query: new URLSearchParams(typeof raw.query === 'string' ? raw.query : ''), body, headers: {}, caller })
   }
 
