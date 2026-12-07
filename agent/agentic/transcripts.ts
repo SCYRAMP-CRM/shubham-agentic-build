@@ -186,6 +186,42 @@ export function findTranscript(sessionId: string, projectsDir = claudeProjectsDi
   return null
 }
 
+/**
+ * F-456 D (the Server's main thread: findTranscript was 12% of it, a readdir of the projects folder and an existsSync in each project folder for every chat asked about, most of them chats that have
+ * no file here): ONE listing of every project folder, as session id → the first file in the order findTranscript looks, kept for `ttlMs`. For the bulk readers that ask about every chat at
+ * once (the marks) and can live with a file that appeared in the last seconds being missed this time. Whoever must find a file that was JUST made (resuming a chat, opening it) asks findTranscript,
+ * which looks in the folders themselves each time.
+ */
+const listings = new Map<string, { at: number; byId: Map<string, string> }>()
+/** The key of a chat in the listing: Windows looks a file up without regard to case (findTranscript's existsSync does), so there the listing is keyed, and asked, in lower case (the second review). */
+export const transcriptIndexKey = (id: string, platform: string = process.platform): string => (platform === 'win32' ? id.toLowerCase() : id)
+export function transcriptIndex(projectsDir = claudeProjectsDir(), ttlMs = 2000, now = Date.now(), platform: string = process.platform): ReadonlyMap<string, string> {
+  const have = listings.get(`${platform}\0${projectsDir}`)
+  if (have && now - have.at < ttlMs && now >= have.at) return have.byId
+  const byId = new Map<string, string>()
+  let dirs: string[] = []
+  try {
+    dirs = readdirSync(projectsDir)
+  } catch {
+    // No projects folder: nothing is found.
+  }
+  for (const d of dirs) {
+    let names: string[]
+    try {
+      names = readdirSync(path.join(projectsDir, d))
+    } catch {
+      continue
+    }
+    for (const n of names) if (n.endsWith('.jsonl')) {
+      const id = transcriptIndexKey(n.slice(0, -'.jsonl'.length), platform)
+      if (!byId.has(id)) byId.set(id, path.join(projectsDir, d, n))
+    }
+  }
+  if (listings.size >= 64) listings.clear()
+  listings.set(`${platform}\0${projectsDir}`, { at: now, byId })
+  return byId
+}
+
 async function readSlice(file: string, start: number, length: number): Promise<string> {
   const h = await open(file, 'r')
   try {

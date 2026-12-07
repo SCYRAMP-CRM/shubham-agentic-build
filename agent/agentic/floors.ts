@@ -309,6 +309,15 @@ export interface FloorStore {
    */
   rows?(): readonly Floor[]
   /**
+   * Backend only (F-456 C): bySession for a READ: the same answer (and the same refusal for a quarantined session) but the store's OWN floor and agent, not copies. Never change them, never keep them.
+   */
+  bySessionRef?(sessionId: string): { floor: Floor; agent: FloorAgent } | null
+  /**
+   * Backend only (F-456 C): a number for a cache of what is worked out from rows(): the same number twice means no method that could change the rows ran in between, and while one runs every
+   * answer is a new number (so nothing worked out in the middle of a change is kept). Optional: a store without it is not cached.
+   */
+  revision?(): number
+  /**
    * Order o7e6d S1 (Agent 3's H1): what this store's load found, read only, as copies: its file missing, a corrupt one set aside (the store
    * started empty), a shape it does not read (kept as it is, read as empty), the floors quarantined at load and every session of theirs.
    * Nothing here hydrates, repairs, validates, commits or writes anything; a store made from a seed reports nothing.
@@ -441,6 +450,35 @@ export function assertCodexThreadAvailable(rows: Floor[], floorId: string, agent
       }
     }
   }
+}
+
+/**
+ * F-456 C: gives a store its revision (FloorStore.revision). Every method but the plain reads counts as a change, before it runs and after it ends (even when it throws): a method that
+ * changes nothing only makes a cache of the rows work again, never a wrong one.
+ */
+const READS = new Set(['list', 'get', 'bySession', 'bySessionRef', 'rows', 'loadStatus', 'hasUnverifiedExecution', 'executionState', 'revision'])
+/** One clock for every store: a store made again (PC Control's is, when its file is read again) never repeats a number an earlier one gave. */
+let revisionClock = 0
+function withRevision(store: FloorStore): FloorStore {
+  let rev = ++revisionClock
+  let running = 0
+  const methods = store as unknown as Record<string, unknown>
+  for (const name of Object.keys(methods)) {
+    const method = methods[name]
+    if (typeof method !== 'function' || READS.has(name)) continue
+    methods[name] = function (this: unknown, ...args: unknown[]) {
+      rev = ++revisionClock
+      running++
+      try {
+        return (method as (...a: unknown[]) => unknown).apply(this, args)
+      } finally {
+        running--
+        rev = ++revisionClock
+      }
+    }
+  }
+  store.revision = () => (running ? (rev = ++revisionClock) : rev)
+  return store
 }
 
 export function createFloorStore(file: string, onChange: () => void = () => {}, opts: FloorStoreOptions = {}): FloorStore {
@@ -626,7 +664,7 @@ export function createFloorStore(file: string, onChange: () => void = () => {}, 
     return !floor.agents.some(a => a.id !== exceptId && a.name.trim().toLowerCase() === w)
   }
 
-  return {
+  const store: FloorStore = {
     hasUnverifiedExecution: () => writeUncertain || metadataUnsupported || quarantined.size > 0 || floors.some(f => f.agents.some(a => a.executionProfile === 'codex-in-claude-v1')),
     executionState(floorId, agentId) {
       if (writeUncertain) throw executionHttpError('execution-intent-uncertain', 'status')
@@ -1428,6 +1466,16 @@ export function createFloorStore(file: string, onChange: () => void = () => {}, 
       return null
     },
 
+    bySessionRef(sessionId) {
+      if (quarantinedSessions.has(sessionId)) throw executionHttpError('execution-invalid', 'runtime')
+      for (const floor of floors) {
+        const agent = floor.agents.find(a => a.sessionId === sessionId)
+        if (agent) return { floor, agent }
+      }
+      return null
+    },
+
     loadStatus: () => ({ ...loadFacts, quarantinedFloors: [...quarantined], quarantinedSessions: [...quarantinedSessions] }),
   }
+  return withRevision(store)
 }

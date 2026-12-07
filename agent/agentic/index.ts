@@ -275,6 +275,7 @@ import { sshAnswer } from '../../shared/ssh-assist.ts'
 import { sshWords, type SshAssist } from '../pc-ssh-term.ts'
 import { createCrmUploads } from '../crm-files/uploads.ts'
 import { createConversations, type Conversations, type ConvSession } from './conversations.ts'
+import { createRowsReader, frozenCopy } from './pc-control-index.ts'
 import { noMeaning, type Embedder } from './embedder.ts'
 import { createMemoryLayer, type MemoryLayer } from './memory-layer.ts'
 import { createMemoryDoor } from './memory-door.ts'
@@ -289,6 +290,8 @@ import {
   copyTranscript,
   encodeProjectPath,
   findTranscript as findClaudeTranscript,
+  transcriptIndex,
+  transcriptIndexKey,
   findTranscriptCwd,
   listSessions,
   sessionFiles,
@@ -296,6 +299,7 @@ import {
   readTranscriptFile,
   transcriptPath,
 } from './transcripts.ts'
+import { createWarnThrottle } from './warn-throttle.ts'
 
 // F-018: the Agentic Workflow section's backend (agentic-claude-manager's floors, agents and
 // their chats, and the tools those chats share), mounted on the agent's local API at /agentic.
@@ -565,6 +569,8 @@ export interface AgenticOptions {
   adoptRetryMs?: number
   /** Tests: how long a copy-up that failed on this PC's own files (a lock, a full disk) waits before the first new try (default 1 min; it doubles each time up to 30 times this). */
   copyUpRetryMs?: number
+  /** Tests: how long the same failure of a copy-up (same chat, same reason, not this PC's own files) is kept to the debug log after its warning (default 1 hour). */
+  pullWarnEveryMs?: number
   /** F-118: who is signed in (agent/auth/). Left out (tests), the app is open: every caller may do everything. */
   auth?: Auth
   /** The local API's base URL, http://127.0.0.1:<port>/agent-api (read when a chat starts). */
@@ -1117,7 +1123,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
   })
   // Order o9465 (order o929e: an existing share is his explicit choice): a person with an agent or a floor of their own or shared with them keeps
   // the Agents routes whatever Settings › Access says; this mount still shows them only those.
-  o.featureAccess?.useShares(c => !!c.person && !access.isAdmin(c) && allFloors().some(f => access.floorSeen(c, f)))
+  o.featureAccess?.useShares(c => !!c.person && !access.isAdmin(c) && readFloors().some(f => access.floorSeen(c, f)))
   // F-070: the screens the overlay assistant can drive (ui-bridge.ts).
   // F-274 + F-273: the setting "Windows by name" is read from the hub's Assistant settings (made below); until then, and in a test that never makes them, it is on.
   let windowsByName: () => boolean = () => true
@@ -1136,12 +1142,12 @@ export function createAgentic(o: AgenticOptions): Agentic {
     // floor id and no text). A person, a second owner, a staff member and a socket that is not the first owner's get nothing.
     if (e.t === 'goal-progress') return isFirstOwner(c) ? JSON.stringify({ t: 'goal-progress', floorId: e.floorId } satisfies AgenticEvent) : null
     if (e.t === 'memory') {
-      const f = allFloors().find(x => x.id === e.floorId)
+      const f = floorRow(e.floorId)
       return f && access.floorSeen(c, f) ? JSON.stringify(e) : null
     }
     if (e.t === 'pc-control') return JSON.stringify({ t: 'pc-control', answer: scopePcControl(e.answer, c) } satisfies AgenticEvent)
     if (e.t === 'floors') return JSON.stringify({ t: 'floors', floors: access.scope(c, e.floors.filter(f => !isPcControl(f))) } satisfies AgenticEvent)
-    const seen = access.visible(c, allFloors())
+    const seen = access.visible(c, readFloors())
     if (seen === null) return JSON.stringify(e)
     const mine = <T>(m: Record<string, T>) => Object.fromEntries(Object.entries(m).filter(([sid]) => seen.has(sid)))
     if (e.t === 'live') return JSON.stringify({ t: 'live', live: mine(e.live) } satisfies AgenticEvent)
@@ -1487,7 +1493,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
       async createProject(name) {
         const r = await crmProxy.request('POST', 'org/projects', { json: { name, description: "Every chat's conversation (its JSONL), copied by the Agentic app (F-211)." } })
         await r.body?.cancel().catch(() => undefined)
-        if (!r.ok) throw new Error(`the CRM did not make the project "${name}" (${r.status})`)
+        if (!r.ok) throw Object.assign(new Error(`the CRM did not make the project "${name}" (${r.status})`), { status: r.status })
       },
     },
     uploads: convUploads,
@@ -1842,6 +1848,27 @@ export function createAgentic(o: AgenticOptions): Agentic {
     }
     return null
   }
+  /**
+   * F-456 C: bySession for a caller that only READS the floor and the agent (which engine a chat runs, where its folder is): on the hub the stores' own rows, not copies of the floor and its agent
+   * (a tenth of the Server's main thread went into copying them for every chat asked about). The same lookups in the same order, the same refusal for a quarantined session (the store's own
+   * check comes first) and the same namespace check; a member, or a store that cannot say its rows: bySession as before.
+   */
+  function bySessionRead(sid: string): { floor: Floor; agent: FloorAgent } | null {
+    const store = pickFloors()
+    if (mode() === 'member' || !store.bySessionRef) return bySession(sid)
+    const own = store.bySessionRef(sid)
+    const rows = readRows()
+    if (!rows) return bySession(sid)
+    if (own) {
+      const floor = process.env.NODE_TEST_CONTEXT ? frozenCopy(own.floor) : own.floor
+      return { floor, agent: floor.agents.find(a => a.sessionId === sid) ?? own.agent }
+    }
+    for (const f of rows) {
+      const agent = f.agents.find(a => a.sessionId === sid)
+      if (agent) return { floor: f, agent }
+    }
+    return null
+  }
 
   const validTransferSid = (id: string) => /^[0-9a-zA-Z-]{8,64}$/.test(id)
   const sameControlId = (a: string | null | undefined, b: string) => a === b || (typeof a === 'string' && UUID_RE.test(a) && UUID_RE.test(b) && a.toLowerCase() === b.toLowerCase())
@@ -1851,8 +1878,37 @@ export function createAgentic(o: AgenticOptions): Agentic {
   // Protected UUID aliases cannot bypass exact-key leases or conversion fences.
   const validMirrorSid = (id: string) => validTransferSid(id) && !(UUID_RE.test(id) && id !== id.toLowerCase() && controlPinnedPc(id))
   function controlPinnedPc(id: string): string | null {
+    // F-456 C: on the hub, from an index of PC Control's ids (pc-control-index.ts) made once for each state of the stores; the old way (every floor copied) for a member.
+    const pinned = rowsReader.pinnedPc(id)
+    if (pinned !== undefined) return pinned
     return allFloors().filter(isPcControl).find(f => sameControlId(f.id,id) || f.agents.some(a =>
       sameControlId(a.id,id) || controlBindingMatches(a,id)))?.targetPcId ?? null
+  }
+  /**
+   * F-456 C (the Server's main thread was 90% busy, a fifth of it floors.list() copying every floor for one lookup, and the PC Control namespace check with it): the hub's floors for a READ, the
+   * two stores' own rows, NOT copied. Never change them, never keep them (in a test run they are a frozen copy, so a caller that does fails there). The PC Control namespace is checked once for
+   * each state of the stores (their revision), not at every call: a collision still throws, at the first call after it appears. A member, or a store that does not say its revision: null, and the
+   * caller reads through list() or allFloors() as before.
+   */
+  function rowsKey(): string | null {
+    const hub = hubFloors.revision?.(), control = controlFloors.store.revision?.()
+    return hub === undefined || control === undefined ? null : `${hub}:${control}`
+  }
+  const rowsReader = createRowsReader({
+    member: () => mode() === 'member',
+    rows: () => (floors.rows ? floors.rows() : null),
+    key: rowsKey,
+    check: rows => checkedPcControlNamespace(rows),
+    view: rows => (process.env.NODE_TEST_CONTEXT ? frozenCopy([...rows]) : rows),
+  })
+  const readRows = (): readonly Floor[] | null => rowsReader.rows()
+  /** One floor by id, for a read (readRows, else list()). */
+  function floorRow(id: string): Floor | undefined {
+    return (readRows() ?? floors.list()).find(f => f.id === id)
+  }
+  /** allFloors() for a caller that only READS the floors (never changes or keeps them): the hub's own rows, not a copy of each (a member: allFloors(), as before). */
+  function readFloors(): Floor[] {
+    return (readRows() ?? allFloors()) as Floor[]
   }
   const controlAlias = (id: string) => controlPinnedPc(id) !== null
 
@@ -1864,7 +1920,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
     const proof = () => {
       const pin = controlPinnedPc(sid)
       if (!pin) return null
-      const floor = allFloors().filter(isPcControl).find(f => f.agents.some(a => controlBindingMatches(a,sid)))
+      const floor = readFloors().filter(isPcControl).find(f => f.agents.some(a => controlBindingMatches(a,sid)))
       const agent = floor?.agents.find(a => controlBindingMatches(a,sid))
       if (!floor || !agent) throw immutablePcControl()
       const hub = team?.hub()
@@ -1893,15 +1949,15 @@ export function createAgentic(o: AgenticOptions): Agentic {
     if (!/^\/floors(?:\/|$)/.test(r.rest)) return
     // Sending is subject to the existing typing ACL and pinned launch guards, not workspace editing.
     if (r.method === 'POST' && /^\/floors\/[^/]+\/agents\/[^/]+\/say(?:-direct)?$/.test(r.rest)) return
-    const id = params[0], f = id ? allFloors().find(f => f.id === id) : null
+    const id = params[0], f = id ? floorRow(id) : null
     if (isPcControl(f)) throw immutablePcControl()
     if (isObject(r.body)) {
       const body = r.body
       if (r.body.workspace === 'pc-control' || r.body.pcControlSlot !== undefined ||
-          (typeof body.floorId === 'string' && isPcControl(allFloors().find(f => f.id === body.floorId))) ||
+          (typeof body.floorId === 'string' && isPcControl(floorRow(body.floorId))) ||
           [r.body.sessionId, r.body.codexThread, r.body.opencodeSession].some(x => typeof x === 'string' && controlAlias(x)) ||
           (Array.isArray(body.agents) && body.agents.some(a => isObject(a) && [a.id,a.sessionId,a.codexThread,a.opencodeSession].some(x => typeof x === 'string' && controlAlias(x)))) ||
-          (Array.isArray(r.body.order) && r.body.order.some(x => typeof x === 'string' && isPcControl(allFloors().find(f => f.id === x))))) throw immutablePcControl()
+          (Array.isArray(r.body.order) && r.body.order.some(x => typeof x === 'string' && isPcControl(floorRow(x))))) throw immutablePcControl()
     }
   }
 
@@ -2073,7 +2129,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
   const threadWatchers = new Map<string, () => void>()
   /** A Codex chat's rollout file, once its conversation id is known and the file is there; null for every other chat. */
   function codexRollout(sid: string): string | null {
-    const at = bySession(sid)
+    const at = bySessionRead(sid)
     const thread = at && engineFor(at.agent) === 'codex' ? at.agent.codexThread : null
     if (!thread || !o.codex) return null
     const cached = rolloutCache.get(thread)
@@ -2084,7 +2140,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
     return found
   }
   /** Every place that looks for a chat's conversation goes through this: a Codex chat's is its rollout, any other chat's is Claude's JSONL. */
-  const isOpenCode = (sid: string) => { const at = bySession(sid); return !!at && engineFor(at.agent) === 'opencode' }
+  const isOpenCode = (sid: string) => { const at = bySessionRead(sid); return !!at && engineFor(at.agent) === 'opencode' }
   // The Server's stalls (profile, 16 Nov): finding a Claude JSONL lists every project folder and asks each for the file (existsSync, on this thread), for every
   // chat, on every GET /runs: 8% of the thread. Where it was FOUND is remembered (a chat whose file is not there yet is never remembered: it appears later);
   // a remembered place is used only while that file is still there (one existsSync instead of one per folder: a moved file is looked for again at once) and for
@@ -2105,6 +2161,20 @@ export function createAgentic(o: AgenticOptions): Agentic {
     return found
   }
   const findTranscript = (sid: string, dir: string): string | null => isOpenCode(sid) ? openCode.file(sid) : codexRollout(sid) ?? claudeTranscript(sid, dir)
+  /**
+   * F-456 D: findTranscript for a reader that asks about EVERY chat at once (the marks): a Claude JSONL from one listing of the project folders (transcripts.ts transcriptIndex, 2 s), not one look in
+   * every folder for each chat that has no file here. A file that appeared in the last 2 s is found by the next call; whoever needs it at once asks findTranscript. The engine is asked first, as there.
+   */
+  const findTranscriptBulk = (sid: string, dir: string): string | null => {
+    if (isOpenCode(sid)) return openCode.file(sid)
+    const rollout = codexRollout(sid)
+    if (rollout) return rollout
+    const key = `${dir}\0${sid}`
+    const hit = claudeFiles.get(key)
+    if (hit && Date.now() - hit.at < CLAUDE_FILE_MS && existsSync(hit.file)) return hit.file
+    const listed = transcriptIndex(dir).get(transcriptIndexKey(sid))
+    return listed && existsSync(listed) ? listed : null
+  }
 
   /** Where this PC keeps a session's JSONL, whether it has it yet or not. */
   function fileOf(sid: string): string {
@@ -2112,7 +2182,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
     if (isOpenCode(sid)) return openCode.mirror(sid)
     const found = findTranscript(sid, projectsDir)
     if (found) return found
-    const at = bySession(sid)
+    const at = bySessionRead(sid)
     return transcriptPath(at?.floor.codeDir ?? defaultCodeDir, sid, projectsDir)
   }
 
@@ -3294,7 +3364,8 @@ export function createAgentic(o: AgenticOptions): Agentic {
   /** Every saved Assistant binding, not only the newest engine. Nothing is copied into a live native transcript. */
   function historyFile(sid: string): string | null {
     if (sid === quickSessionId(SBSKRRT_OWNER.id)) return existsSync(quickHistory.file) ? quickHistory.file : null
-    for (const f of floors.list()) for (const a of f.agents) if (keepsAssistantHistory(a)) {
+    // F-456 (review): the conversation backup asks this for every chat it has no file remembered for, at every pass: the stores' own rows (read only), not a copy of every floor each time.
+    for (const f of readFloors()) for (const a of f.agents) if (keepsAssistantHistory(a)) {
       const h = a.conversationHistory?.find(r => r.sessionId === sid)
       const engine = a.sessionId === sid ? engineFor(a) : h?.engine
       const thread = a.sessionId === sid ? a.codexThread : h?.codexThread
@@ -3523,7 +3594,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
     if (mode() !== 'hub' || !subs.size || pushTimer) return
     pushTimer = setTimeout(() => {
       pushTimer = null
-      const list = floors.list()
+      const list = readFloors()
       const staffClasses = hubStaffClasses(list)
       classesPushed = classesFingerprint(staffClasses)
       // Orders of95c / o9ccb / ocf0e: staffTyping, the choice in force here, so the members type by the Server's choice (PC link only).
@@ -3536,10 +3607,10 @@ export function createAgentic(o: AgenticOptions): Agentic {
   /** The marks of every floor session this PC has a copy of. */
   function marksHere(): Record<string, FileMark> {
     const out: Record<string, FileMark> = {}
-    for (const f of allFloors())
+    for (const f of readRows() ?? allFloors())
       for (const a of f.agents) {
         if (!a.sessionId) continue
-        const found = findTranscript(a.sessionId, projectsDir)
+        const found = findTranscriptBulk(a.sessionId, projectsDir)
         if (found) out[a.sessionId] = markOf(found)
       }
     return out
@@ -3595,6 +3666,17 @@ export function createAgentic(o: AgenticOptions): Agentic {
    */
   const copyUpRetry = new Map<string, { until: number; step: number; wait: number; code: string }>()
   const copyUpFirstWait = o.copyUpRetryMs ?? 60_000
+  /**
+   * F-456 (the member's warn spam, 7 Dec 2026): a copy-up that fails for a reason that is not this PC's own files (the far end or a guard refused it, the link dropped) was a WARN at every
+   * state frame, ~15,500 lines a day on one PC for chats refused every time. The same chat with the same reason is warned once an hour and goes to the debug log in between; a new reason, or
+   * the same one after the hour, is warned. NOTHING about the retry changes: a refusal costs no I/O and a link that dropped must be tried again at once.
+   */
+  const pullWarnThrottle = createWarnThrottle(o.pullWarnEveryMs ?? 3_600_000)
+  function pullFailedText(sid: string, text: string) {
+    // The same reason with its numbers left out (a size, a count), so that a changing number is not a new reason.
+    if (pullWarnThrottle(`${sid}\n${text.replace(/\d+/g, '#')}`)) log?.warn(text)
+    else log?.debug(text)
+  }
   const waitText = (ms: number) => (ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${ms} ms`)
   function backfill(link: LinkPeer, sid: string) {
     if (pulling.has(sid) || chats.info(sid) || switchFences.blocked(sid) || copyUpRefused(link, sid)) return
@@ -3615,7 +3697,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
       .catch(e => {
         const id = sid.slice(0, 8)
         const f = pullFailureOf(e)
-        if (!f?.local) return void log?.warn(`couldn't bring chat ${id} up from ${link.name}: ${message(e)}`)
+        if (!f?.local) return void pullFailedText(sid, `couldn't bring chat ${id} up from ${link.name}: ${message(e)}`)
         const prev = copyUpRetry.get(sid)
         const step = prev ? prev.step + 1 : 0
         const wait = Math.min(copyUpFirstWait * 2 ** step, copyUpFirstWait * 30)
@@ -3719,7 +3801,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
       if (sub) dropSub()
       // Order o7e6d S1 (M3, Lead): the classes the members get follow this PC's sign-in too (an administrator added or removed), not only its
       // floors: a change of them is pushed like a change of the floors.
-      if (mode() === 'hub' && subs.size && classesFingerprint(hubStaffClasses(floors.list())) !== classesPushed) pushState()
+      if (mode() === 'hub' && subs.size && classesFingerprint(hubStaffClasses(readFloors())) !== classesPushed) pushState()
       return
     }
     const link = team!.hub()?.link ?? null
@@ -5591,15 +5673,18 @@ export function createAgentic(o: AgenticOptions): Agentic {
   /** Every chat waiting at a question now. */
   function waitingQuestions(): WaitingQuestion[] {
     const where = whereAll()
-    return floors.list().flatMap(f => f.agents.flatMap(a => (a.sessionId && where[a.sessionId]?.state === 'question' ? [{ sessionId: a.sessionId, floorId: f.id, floorName: f.name, agentId: a.id, agentName: a.name }] : [])))
+    return (readRows() ?? floors.list()).flatMap(f => f.agents.flatMap(a => (a.sessionId && where[a.sessionId]?.state === 'question' ? [{ sessionId: a.sessionId, floorId: f.id, floorName: f.name, agentId: a.id, agentName: a.name }] : [])))
   }
   /** The route in force for a floor NOW: its chosen people who still have a share on it (read from the floor as it is); nobody left, the owner. */
-  const questionRouteOf = (floorId: string) => (floorRoutable(floors.list().find(f => f.id === floorId)) ? effectiveRoute(questionRouting.route(floorId), floors.list().find(f => f.id === floorId) ?? null) : OWNER_ROUTE)
+  const questionRouteOf = (floorId: string) => {
+    const f = floorRow(floorId)
+    return floorRoutable(f) ? effectiveRoute(questionRouting.route(floorId), f) : OWNER_ROUTE
+  }
   // floorRoutable and routableChat: decision-routing.ts (pure, each exclusion pinned on its own: PC control, a person's Assistant, the Orchestrator
   // and the phone's chats, Agent 3's F1).
   /** The route of one waiting question: its floor's in force, unless its chat's prompts stay the owner's whatever the floor's route. */
   const routeOfQuestion = (q: WaitingQuestion): QuestionRoute => {
-    const f = floors.list().find(x => x.id === q.floorId), a = f?.agents.find(x => x.id === q.agentId)
+    const f = floorRow(q.floorId), a = f?.agents.find(x => x.id === q.agentId)
     // F4 (Agent 14): a prompt goes to the people of its floor only where they can answer it: a chat on the Server (on the default typing choice) stays the OWNER's, so his list, his badge and his heartbeat count it and it is never left with nobody.
     return f && a && routableChat(f, a) && access.typingScopeOpen(a) ? questionRouteOf(f.id) : OWNER_ROUTE
   }

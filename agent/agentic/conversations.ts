@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { crmCooldown } from '../claude/crm-cooldown.ts'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import type { CrmNode, CrmUpload, CrmUploadStart } from '../../shared/crm-files.ts'
 import { BROWSER_PRIVATE_MARK } from '../../shared/browser.ts'
@@ -20,6 +20,11 @@ import { writeAtomic } from '../config.ts'
 // most a few in all. claude only appends to its file; a copy that is shorter, or differs before the bytes already sent (F-021 replaced a diverged copy whole), starts again from
 // its first byte as a new EPOCH. manifest.json (a new version of the same file each time: once everything that waited is up, and every 5 minutes while a long backlog goes)
 // lists the parts the CRM has, in order, with their byte ranges and sha256: the parts of the last epoch, joined in that order, are the conversation.
+//
+// F-456 (7 Dec 2026, hub load: "connecting, connecting"), A: while the CRM did not answer, a part was copied (read, blanked, hashed, written) on the agent's main thread and then
+// refused at the upload, and the next tick, 5 s later, copied the same range again, for every session due: 47% of that thread. Now a failure waits: a session whose copy or
+// upload failed is not tried again for 1 minute, doubling to 30 minutes (only a part that went up starts it over), and a CRM that does not answer (the network, a 5xx, a 429)
+// stops the whole pass at once and every pass for 1 minute, doubling to 15 minutes (only an upload the CRM took starts it over): nothing is copied or asked while it waits.
 
 /** The CRM project the conversations go into. */
 export const CONVERSATIONS_PROJECT = 'Conversations'
@@ -64,6 +69,14 @@ export interface ConvRules {
   manifestEveryMs: number
   /** Parts and manifests on their way at once, in all. */
   maxInFlight: number
+  /** F-456 A: a session whose copy or upload failed is not tried again for this long, doubling at each failure up to `failWaitCapMs`; a part that went up starts it over. */
+  failWaitMs: number
+  failWaitCapMs: number
+  /** F-456 A: while the CRM does not answer nothing is copied or asked, for this long, doubling at each failure up to `crmWaitCapMs`; an upload the CRM took starts it over. */
+  crmWaitMs: number
+  crmWaitCapMs: number
+  /** F-456 D: a chat that has no file on this PC is not looked for in every project folder again for this long (a file that appears is found within it). */
+  fileMissMs: number
 }
 
 export const CONV_RULES: ConvRules = {
@@ -74,6 +87,11 @@ export const CONV_RULES: ConvRules = {
   endedQuietMs: 30_000,
   manifestEveryMs: 5 * 60_000,
   maxInFlight: 4,
+  failWaitMs: 60_000,
+  failWaitCapMs: 30 * 60_000,
+  crmWaitMs: 60_000,
+  crmWaitCapMs: 15 * 60_000,
+  fileMissMs: 30_000,
 }
 
 export interface ConversationsOptions {
@@ -93,6 +111,8 @@ export interface ConversationsOptions {
   /** How often the files are looked at (ms); 0: never by itself (tests call tick). */
   tickMs?: number
   log?: { info(m: string): void; warn(m: string): void }
+  /** Test seam: what copies a part (default: copyPartAsync, at COPY_PACE). A bare string is the sha256; the mark of the end of the file is then taken afterwards, as before F-456. */
+  copy?: (file: string, from: number, to: number, out: string, hidden: Set<string>) => string | CopyResult | Promise<string | CopyResult>
 }
 
 interface Part {
@@ -200,6 +220,60 @@ export function markAt(file: string, offset: number): string {
 }
 
 /**
+ * F-456 B (the independent review, 7 Dec 2026): a copy reads its file in several steps with the event loop running between them, and the hub's own mirror may RENAME a new file over the file
+ * between two steps (mirror.ts replacer). A part made of two versions can let an answer through whose call, blanked in the other version, this copy never saw. So every step is read from the file
+ * it was started on: which file that is, is its device, file number and birth time (an append changes none of them), asked of the very handle the step reads. A rename-over always gives the new
+ * file ANOTHER FILE NUMBER (the old file is still there, set aside, when the new one is renamed in: mirror.ts replacer, writeAtomic); the birth time changes with it on most file systems, but on NTFS
+ * the replacer's swap gives the new file the OLD file's birth time (the name's tunnelling), so there the file number is what tells the two apart: it is never left out of the identity.
+ */
+export const identOf = (st: { dev: bigint; ino: bigint; birthtimeNs: bigint }): string => `${st.dev}:${st.ino}:${st.birthtimeNs}`
+export function identityOf(file: string): string {
+  const fd = openSync(file, 'r')
+  try {
+    return identOf(fstatSync(fd, { bigint: true }))
+  } finally {
+    closeSync(fd)
+  }
+}
+const REPLACED = 'the conversation file was replaced while its part was being copied; nothing of it is kept'
+/**
+ * A part that does not begin at the start of a row, or does not end at the end of one, in the file the copy read (the file was replaced after the part was cut, so its ends belong to another
+ * version: the rest of a private row would be in the next part with no mark in it, and go out as an ordinary row). Nothing is kept of such a copy; the next pass cuts the part again.
+ */
+const boundaryError = (what: string): Error => Object.assign(new Error(`the conversation file changed after its part was cut: ${what}; nothing of it is kept`), { partBoundary: true })
+const isBoundary = (e: unknown): boolean => !!e && typeof e === 'object' && (e as { partBoundary?: unknown }).partBoundary === true
+/** readAt, from the file whose identity is `ident` only: another file there (a replacement) throws, and nothing is read from it. */
+function readSame(file: string, from: number, length: number, ident: string): Buffer {
+  const fd = openSync(file, 'r')
+  try {
+    if (identOf(fstatSync(fd, { bigint: true })) !== ident) throw new Error(REPLACED)
+    const buf = Buffer.allocUnsafe(Math.max(0, length))
+    let got = 0
+    while (got < length) {
+      const n = readSync(fd, buf, got, length - got, from + got)
+      if (n <= 0) break
+      got += n
+    }
+    return got === length ? buf : buf.subarray(0, got)
+  } finally {
+    closeSync(fd)
+  }
+}
+/** markAt, from the file whose identity is `ident` only. */
+function markSame(file: string, offset: number, ident: string): string {
+  const from = Math.max(0, offset - 4096)
+  const bytes = readSame(file, from, offset - from, ident)
+  if (bytes.length !== offset - from) throw new Error('the conversation file is shorter than it was a moment ago')
+  return createHash('sha1').update(bytes).digest('hex')
+}
+
+/** What a copy of a part gives: the sha256 of what it wrote, and the mark (markAt) of the file at its end, taken from the very file it read. */
+export interface CopyResult {
+  sha256: string
+  mark: string
+}
+
+/**
  * Where a part that starts at `from` ends: just after the last newline at or before `limit`; when there is none (one row longer than the most a part holds), just after the next
  * newline before `size`; `from` when the file has no whole row after `from` yet.
  */
@@ -243,8 +317,13 @@ const callOf = (tools: string) =>
       `|"name"\\s*:\\s*"(?:mcp__)?[^"]{1,100}__(?:${tools})"\\s*,\\s*"(?:input|arguments)"\\s*:` +
       `|"tool"\\s*:\\s*"(?:${tools})"`,
   )
-const BROWSER_CALL = callOf('browser_open|browser_read')
-const PHONE_CALL = callOf('phone_screen|phone_control')
+// The names the calls are looked for by (also the first, cheap, look at a row: see GATE below).
+const BROWSER_TOOLS = ['browser_open', 'browser_read']
+const PHONE_TOOLS = ['phone_screen', 'phone_control']
+const UI_TOOLS = ['ui_control']
+const SSH_TOOLS = ['ssh_open', 'ssh_read', 'ssh_type', 'ssh_close']
+const BROWSER_CALL = callOf(BROWSER_TOOLS.join('|'))
+const PHONE_CALL = callOf(PHONE_TOOLS.join('|'))
 // The shots folder's name, then a slash or one to four backslashes (a path in a row is escaped once or twice), then the file's name.
 const PHONE_SHOT = new RegExp(`${PHONE_SHOTS_DIR}(?:\\\\{1,4}|/)shot-`)
 /**
@@ -266,10 +345,10 @@ const STAND_IN = Buffer.from('{"type":"private","note":"A row of the Browser or 
  * Order o9d97 (the overlay Assistant uses the Browser's tabs with ui_control): its calls that act in a tab (a b-ref, so what it typed there) or open
  * an address in one (browse) hold the page's address or words too. Its answers carry the mark (the Browser part of the screen).
  */
-const UI_CALL = callOf('ui_control')
+const UI_CALL = callOf(UI_TOOLS.join('|'))
 const UI_IN_BROWSER = /"action"\s*:\s*"browse"|"ref"\s*:\s*"b\d{1,5}"/
 /** Order o68f0: an SSH terminal's rows: the calls (what is typed, where) and their answers (marked SSH_PRIVATE_MARK: the terminal's text). */
-const SSH_CALL = callOf('ssh_open|ssh_read|ssh_type|ssh_close')
+const SSH_CALL = callOf(SSH_TOOLS.join('|'))
 /** Order o68f0, slice 2: ui_control typing into the SSH terminal through the screen (ref s1). */
 const UI_IN_SSH = /"ref"\s*:\s*"s\d{1,3}"/
 const privateText = (s: string): boolean =>
@@ -284,7 +363,27 @@ const privateText = (s: string): boolean =>
   PHONE_SHOT.test(s) ||
   s.includes(SSH_PRIVATE_MARK) ||
   SSH_CALL.test(s)
-export const privateRow = (row: Buffer): boolean => privateText(row.toString('latin1'))
+/**
+ * F-456 B: the first, cheap look at a row. Every check of privateText, answersHidden and SUMMARY needs one of these literals in the row (a mark, a tool's name, the quick fragment's type, the
+ * phone shots' folder, a tool id's key, a compaction summary's words), so a row with none of them is not private and goes through as it is: no regex, no second look. ONE regex of plain
+ * literals instead of nine, and the rows that hit it (a few in a hundred) go through the full checks, which are untouched: the answer is the same for every row. GATE_IDS adds the keys of a
+ * tool id (a session that has blanked a row), GATE_ALL the words of a compaction summary (a session that has had a private row: PRIVATE_SEEN). The literals come from the same constants the
+ * checks are made of; a test pins that no private row misses its gate.
+ */
+const literal = (x: string) => x.replace(/[.*+?^${}()|[\]\\\-/]/g, '\\$&')
+const GATE_BASE_LITERALS = ['quick-delta', BROWSER_PRIVATE_MARK, PHONE_PRIVATE_MARK, SSH_PRIVATE_MARK, PHONE_SHOTS_DIR, ...BROWSER_TOOLS, ...PHONE_TOOLS, ...UI_TOOLS, ...SSH_TOOLS]
+const GATE_ID_LITERALS = ['tool_use_id', 'toolUseID', 'call_id']
+const GATE_SUMMARY_LITERALS = ['isCompactSummary', 'This session is being continued from a previous conversation']
+const gateOf = (words: string[]) => new RegExp(words.map(literal).join('|'))
+export const GATE_BASE = gateOf(GATE_BASE_LITERALS)
+export const GATE_IDS = gateOf([...GATE_BASE_LITERALS, ...GATE_ID_LITERALS])
+export const GATE_ALL = gateOf([...GATE_BASE_LITERALS, ...GATE_ID_LITERALS, ...GATE_SUMMARY_LITERALS])
+/** The gate for a session in this state: what the checks can find depends on what it has hidden so far. */
+const gateFor = (hidden: ReadonlySet<string>): RegExp => (hidden.has(PRIVATE_SEEN) ? GATE_ALL : hidden.size ? GATE_IDS : GATE_BASE)
+export const privateRow = (row: Buffer): boolean => {
+  const s = row.toString('latin1')
+  return GATE_BASE.test(s) && privateText(s)
+}
 /** True when the row answers a tool call whose row was blanked. */
 const answersHidden = (s: string, hidden: ReadonlySet<string>): boolean => {
   if (!hidden.size) return false
@@ -305,8 +404,17 @@ export function blankRow(row: Buffer): Buffer {
 /**
  * Copies bytes [from, to) of `file` into `out` (the Browser's and the phone's rows blanked, the same length), and gives the sha256 of what it wrote.
  * `hidden`: the tool ids of blanked rows so far (the session's); this adds to it.
+ *
+ * F-456 B: one step is at most 1 MiB (read, rows looked at, hashed, written) and the generator gives control back after each, so `copyRange` (all the steps in a row) and `copyRangeAsync`
+ * (the event loop runs between them) are the same code and write the same bytes. A step is ~10 ms; a pass can no longer hold the agent's main thread for a whole part (up to 64 MiB).
  */
-export function copyRange(file: string, from: number, to: number, out: string, hidden: Set<string> = new Set()): string {
+function* copySteps(file: string, from: number, to: number, out: string, hidden: Set<string>, gated = true): Generator<number, CopyResult, undefined> {
+  const ident = identityOf(file)
+  // The byte before the part is a line end (a part starts at a row's start), read from the file the copy started on.
+  if (from > 0) {
+    const before = readSame(file, from - 1, 1, ident)
+    if (before.length !== 1 || before[0] !== 0x0a) throw boundaryError('the part does not begin at the start of a row')
+  }
   const hash = createHash('sha256')
   mkdirSync(path.dirname(out), { recursive: true })
   writeFileSync(out, '')
@@ -320,6 +428,8 @@ export function copyRange(file: string, from: number, to: number, out: string, h
   const row = (pieces: Buffer[]) => {
     const r = pieces.length === 1 ? pieces[0] : Buffer.concat(pieces)
     const s = r.toString('latin1')
+    // F-456 B: a row with none of the literals the checks need is not private (see GATE_BASE): no check is made of it.
+    if (gated && !gateFor(hidden).test(s)) return r
     if (!privateText(s) && !answersHidden(s, hidden) && !(hidden.has(PRIVATE_SEEN) && SUMMARY.test(s))) return r
     // Newest last (the session keeps the newest HIDDEN_KEEP): an id seen again moves to the end, and so does the session's private flag.
     const keep = (id: string) => {
@@ -333,7 +443,7 @@ export function copyRange(file: string, from: number, to: number, out: string, h
   }
   try {
     for (let at = from; at < to;) {
-      const chunk = readAt(file, at, Math.min(1024 * 1024, to - at))
+      const chunk = readSame(file, at, Math.min(COPY_STEP, to - at), ident)
       if (!chunk.length) throw new Error('the conversation file is shorter than it was a moment ago')
       at += chunk.length
       const outs: Buffer[] = []
@@ -345,14 +455,85 @@ export function copyRange(file: string, from: number, to: number, out: string, h
       }
       if (start < chunk.length) carry.push(chunk.subarray(start))
       if (outs.length) put(outs.length === 1 ? outs[0] : Buffer.concat(outs))
+      yield chunk.length
     }
-    // A last row with no line end (a part always ends with one; never trusted blindly).
-    if (carry.length) put(row(carry))
+    // A last row with no line end: a part always ends with one (partEnd cuts just after a newline), so this part's end is not where the file it was cut from ends a row: refused, never sent.
+    if (carry.length) throw boundaryError('the part does not end at the end of a row')
+    // The mark of this end of the file, from the same file as every step (a file put in its place since throws): what the next pass compares to know the file is still this one.
+    const mark = markSame(file, to, ident)
+    return { sha256: hash.digest('hex'), mark }
   } finally {
     closeSync(fdOut)
   }
-  return hash.digest('hex')
 }
+/** The most one step of a copy reads. */
+const COPY_STEP = 1024 * 1024
+
+export function copyRange(file: string, from: number, to: number, out: string, hidden: Set<string> = new Set()): string {
+  const steps = copySteps(file, from, to, out, hidden)
+  for (;;) {
+    const r = steps.next()
+    if (r.done) return r.value.sha256
+  }
+}
+
+/** The reference for the gate's test: every row goes through the full checks, as before F-456 B (the same bytes are expected). */
+export function copyRangeUngated(file: string, from: number, to: number, out: string, hidden: Set<string> = new Set()): string {
+  const steps = copySteps(file, from, to, out, hidden, false)
+  for (;;) {
+    const r = steps.next()
+    if (r.done) return r.value.sha256
+  }
+}
+
+export interface CopyPace {
+  /** The most bytes a second one copy takes (0: no limit). The wait is a timer, so the event loop is free meanwhile. */
+  bytesPerSec: number
+  /** Asked after each step: true stops the copy (the app is closing); the temp file is closed and an error says so. */
+  stop?: () => boolean
+}
+/** The pace of the conversation copy (F-456 B): a part of 64 MiB takes ~8 s (the backup of a busy day is ~2 MiB a second), and in all that time the event loop runs between the steps. */
+export const COPY_PACE: CopyPace = { bytesPerSec: 8 * 1024 * 1024 }
+
+const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve))
+const sleepFor = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+/** `copyRange`, with the event loop let go after each 1 MiB step and the copy held to `pace.bytesPerSec`: the same bytes and the same sha256. */
+export async function copyRangeAsync(file: string, from: number, to: number, out: string, hidden: Set<string> = new Set(), pace: CopyPace = COPY_PACE): Promise<string> {
+  return (await copyPartAsync(file, from, to, out, hidden, pace)).sha256
+}
+
+/** copyRangeAsync with the mark of the file's end as well (see CopyResult); a file replaced meanwhile throws. */
+export async function copyPartAsync(file: string, from: number, to: number, out: string, hidden: Set<string> = new Set(), pace: CopyPace = COPY_PACE): Promise<CopyResult> {
+  const steps = copySteps(file, from, to, out, hidden)
+  const t0 = Date.now()
+  let bytes = 0
+  try {
+    for (;;) {
+      const r = steps.next()
+      if (r.done) return r.value
+      bytes += r.value
+      if (pace.stop?.()) throw new Error('the copy was stopped')
+      // Behind the pace: the time those bytes are allowed is not over yet. Not behind: still give the loop a turn.
+      const early = pace.bytesPerSec > 0 ? (bytes / pace.bytesPerSec) * 1000 - (Date.now() - t0) : 0
+      if (early >= 1) await sleepFor(early)
+      else await nextTurn()
+    }
+  } finally {
+    steps.return({ sha256: '', mark: '' })
+  }
+}
+
+/**
+ * What is this PC's own, though it was thrown by a call that goes to the CRM (the uploads engine is mostly local: its queue cap, its disk, its temp file): never the CRM not answering. By the
+ * CrmFilesError code (nospace 507, toomany 429 = the local queue cap, toolarge, badname, ...) or a file system error's.
+ */
+export const LOCAL_ERROR_CODES = ['nospace', 'toomany', 'toolarge', 'badname', 'blocked', 'unsupported', 'driver-missing', 'ENOENT', 'EBUSY', 'EACCES', 'EPERM', 'ENOSPC', 'EMFILE', 'ENFILE', 'EISDIR', 'ENOTDIR', 'EROFS', 'EEXIST', 'EIO'] as const
+/** The codes a failed connection carries (on the error, or on its cause: undici's "fetch failed" has the real one there). */
+export const NETWORK_ERROR_CODES = ['ECONNREFUSED', 'ECONNRESET', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'EPIPE', 'ENETUNREACH', 'ENETDOWN', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_CLOSED'] as const
+const NETWORK_CODES = new Set<string>(NETWORK_ERROR_CODES)
+/** The statuses that say the CRM is busy (429, 408) or is not there (a gateway's 502, 503, 504); a 500 or a 4xx is one request's. */
+const DOWN_STATUSES = new Set([429, 408, 502, 503, 504])
 
 export function createConversations(o: ConversationsOptions): Conversations {
   const rules: ConvRules = { ...CONV_RULES, ...o.rules }
@@ -363,6 +544,14 @@ export function createConversations(o: ConversationsOptions): Conversations {
   /** In memory only: per session, when its file was last seen to grow, how big it was, when its first waiting byte was seen, its last error. */
   const seen = new Map<string, { size: number; grewAt: number; waitingSince?: number; error?: string }>()
   const fileCache = new Map<string, string>()
+  const copy = o.copy ?? ((file, from, to, out, hidden) => copyPartAsync(file, from, to, out, hidden, { ...COPY_PACE, stop: () => closed }))
+  /** F-456 A, in memory only: per session, when it may be tried again after a failure (`step` counts the failures since a part went up); and when the CRM may be asked again. */
+  const hold = new Map<string, { until: number; step: number; wait: number }>()
+  let crmFails = 0
+  let crmUntil = 0
+  let crmWait = 0
+  /** A wait that is not over: `until` is ahead, and by no more than the wait itself (a clock stepped back never keeps a session, or the whole backup, waiting for the skew). */
+  const stillWaiting = (until: number, wait: number) => now() < until && until - now() <= wait
   let dirty = false
   let running: Promise<void> | null = null
   let closed = false
@@ -405,12 +594,80 @@ export function createConversations(o: ConversationsOptions): Conversations {
     else seen.set(sid, { size: -1, grewAt: now(), error: what })
     o.log?.warn(`conversations: chat ${sid.slice(0, 8)}: ${what}`)
   }
+  /** A call to the drive or the uploads: what it throws is marked as the CRM's side (a failure of a file of this PC is not). */
+  async function viaCrm<T>(call: () => Promise<T>): Promise<T> {
+    try {
+      return await call()
+    } catch (e) {
+      throw Object.assign(e instanceof Error ? e : new Error(String(e)), { viaCrm: true })
+    }
+  }
+  /**
+   * What is this PC's own, though it was thrown by a call that goes to the CRM (the uploads engine is mostly local: its queue cap, its disk, its temp file): never the CRM not answering
+   * (the independent review, 7 Dec 2026). By the CrmFilesError code (nospace 507, toomany 429 = the local queue cap, toolarge, badname, ...) or a file system error's.
+   */
+  const LOCAL_CODES = new Set<string>(LOCAL_ERROR_CODES)
+  /**
+   * The CRM did not answer: the drive said so (code crm-down, which is a 502), the network failed (a network error code, or undici's own TypeError "fetch failed"), a time-out, it is busy (429, 408), or a
+   * gateway says it is not there (502, 503, 504). Nothing else: an error with no status and no code of the kind (a TypeError of a bug), a 500 or another 4xx/5xx is about one request, so it is that
+   * session's own (the independent review, 7 Dec 2026: a session that fails the same way every time must not hold up every other session's backup); a trouble of this PC's is not the CRM either.
+   */
+  const crmDown = (e: unknown): boolean => {
+    const err = e as { viaCrm?: unknown; status?: unknown; code?: unknown; cause?: { code?: unknown } | null; name?: unknown; message?: unknown } | null
+    if (!err?.viaCrm) return false
+    const code = typeof err.code === 'string' ? err.code : ''
+    if (LOCAL_CODES.has(code)) return false
+    if (code === 'crm-down' || NETWORK_CODES.has(code)) return true
+    if (typeof err.cause?.code === 'string' && NETWORK_CODES.has(err.cause.code)) return true
+    if (err instanceof TypeError && err.message === 'fetch failed') return true
+    if (err.name === 'AbortError' || err.name === 'TimeoutError') return true
+    return typeof err.status === 'number' && DOWN_STATUSES.has(err.status)
+  }
+  const waitText = (ms: number) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : `${Math.round(ms / 1000)} s`)
+  /**
+   * A part (or manifest) of this session went up: its waits start over, and so do the CRM's if it had any. A session that waits after ITS OWN failure is not let go by another session's success (the
+   * second review: a session that fails every time, let go at every success of a healthy one, set the CRM's wait going again at each pass and held the healthy one up): it waits its own wait, and
+   * its steps go on doubling.
+   */
+  function uploaded(sid: string) {
+    hold.delete(sid)
+    if (crmFails) o.log?.info('conversations: the CRM answers again')
+    crmFails = 0
+    crmUntil = 0
+    crmWait = 0
+  }
+  /** A failure: this session waits (1 min, doubling to 30), and when it was the CRM, no session is looked at (1 min, doubling to 15). Said once per step. */
+  function failed(sid: string, e: unknown) {
+    const prev = hold.get(sid)
+    const step = prev ? prev.step + 1 : 0
+    const down = crmDown(e)
+    const sessionWait = Math.min(rules.failWaitMs * 2 ** Math.min(step, 40), rules.failWaitCapMs)
+    const wait = down ? Math.min(rules.crmWaitMs * 2 ** Math.min(crmFails, 40), rules.crmWaitCapMs) : 0
+    // The session that met the CRM not answering waits its own wait AFTER the CRM's: when the CRM's is over, another session asks first (a request of this one may be what the CRM cannot answer: with
+    // both waits ending together this one was tried first at every pass and held up every other session, the second review's head of line). A success of another session starts everything over.
+    hold.set(sid, { until: now() + wait + sessionWait, step, wait: wait + sessionWait })
+    if (!down) return false
+    crmFails++
+    crmUntil = now() + wait
+    crmWait = wait
+    o.log?.warn(`conversations: the CRM did not answer (${e instanceof Error ? e.message : String(e)}): nothing is copied or asked for ${waitText(wait)}`)
+    return true
+  }
+  /** F-456 D, in memory only: when a chat was last looked for and had no file here (every pass looked in every project folder for each such chat). */
+  const missedAt = new Map<string, number>()
   const fileOf = (sid: string): string | null => {
     const cached = fileCache.get(sid)
     if (cached && existsSync(cached)) return cached
+    const missed = missedAt.get(sid)
+    if (missed !== undefined && now() - missed < rules.fileMissMs && now() >= missed) return null
     const f = o.fileOf(sid)
-    if (f) fileCache.set(sid, f)
-    else fileCache.delete(sid)
+    if (f) {
+      fileCache.set(sid, f)
+      missedAt.delete(sid)
+    } else {
+      fileCache.delete(sid)
+      missedAt.set(sid, now())
+    }
     return f
   }
   const inFlight = () =>
@@ -420,7 +677,7 @@ export function createConversations(o: ConversationsOptions): Conversations {
 
   async function project(): Promise<string | null> {
     if (state.project) return state.project
-    const kids = (await o.drive.children('cat:projects')).children
+    const kids = (await viaCrm(() => o.drive.children('cat:projects'))).children
     const hit = kids.filter(k => k.kind === 'project' && k.name.trim() === CONVERSATIONS_PROJECT).sort((a, b) => a.id.localeCompare(b.id))[0]
     if (hit) {
       state.project = hit.id
@@ -433,16 +690,16 @@ export function createConversations(o: ConversationsOptions): Conversations {
     state.projectAskedAt = now()
     dirty = true
     save()
-    await o.drive.createProject(CONVERSATIONS_PROJECT)
+    await viaCrm(() => o.drive.createProject(CONVERSATIONS_PROJECT))
     o.log?.info(`conversations: the CRM project "${CONVERSATIONS_PROJECT}" was made`)
     return null
   }
 
   async function childFolder(parent: string, name: string): Promise<string> {
-    const kids = (await o.drive.children(parent)).children
+    const kids = (await viaCrm(() => o.drive.children(parent))).children
     const hit = kids.find(k => k.isFolder && k.kind === 'group' && k.name.trim().toLowerCase() === name.toLowerCase())
     if (hit) return hit.id
-    return (await o.drive.folder(parent, name)).id
+    return (await viaCrm(() => o.drive.folder(parent, name))).id
   }
 
   /** <project> › owner › PC › floor › agent › sessionId; where the CRM refuses that deep a folder, one folder with all of those names under the project. */
@@ -474,12 +731,19 @@ export function createConversations(o: ConversationsOptions): Conversations {
     if (!folder) return
     const tmp = path.join(partsDir, `${KEY_SAFE(sid)}-${st.epoch}-${st.next}.jsonl`)
     const hidden = new Set(st.hidden ?? [])
-    const sha256 = copyRange(file, from, to, tmp, hidden)
+    let made: string | CopyResult
+    try {
+      made = await copy(file, from, to, tmp, hidden)
+    } catch (e) {
+      rmSync(tmp, { force: true })
+      throw e
+    }
+    const sha256 = typeof made === 'string' ? made : made.sha256
     try {
       for (let tries = 0; ; tries++) {
         const n = st.next
         try {
-          const u = await o.uploads.addFile({ kind: 'new', target: folder, name: partName(n), type: 'application/x-ndjson', clientKey: `cv-${KEY_SAFE(sid)}-${st.epoch}-${n}` }, tmp)
+          const u = await viaCrm(() => o.uploads.addFile({ kind: 'new', target: folder, name: partName(n), type: 'application/x-ndjson', clientKey: `cv-${KEY_SAFE(sid)}-${st.epoch}-${n}` }, tmp))
           st.parts.push({ n, epoch: st.epoch, from, to, sha256, pc: st.pc, at: new Date(now()).toISOString(), uploadId: u.id, ...(u.state === 'done' ? { done: true, fileId: u.node?.id } : {}) })
           st.next = n + 1
           break
@@ -496,9 +760,10 @@ export function createConversations(o: ConversationsOptions): Conversations {
       rmSync(tmp, { force: true })
     }
     st.sent = to
-    st.mark = markAt(file, to)
+    st.mark = typeof made === 'string' ? markAt(file, to) : made.mark
     if (hidden.size) st.hidden = [...hidden].slice(-HIDDEN_KEEP)
     dirty = true
+    uploaded(sid)
   }
 
   function manifestOf(sid: string, st: Sess): string {
@@ -530,9 +795,11 @@ export function createConversations(o: ConversationsOptions): Conversations {
     mkdirSync(partsDir, { recursive: true })
     writeFileSync(tmp, manifestOf(sid, st))
     try {
-      const u = await o.uploads.addFile(
-        m.fileId ? { kind: 'version', target: m.fileId, name: 'manifest.json', type: 'application/json', clientKey: `cm-${KEY_SAFE(sid)}-${st.epoch}-${doneCount}` } : { kind: 'new', target: st.folder, name: 'manifest.json', type: 'application/json', clientKey: `cm-${KEY_SAFE(sid)}-${st.epoch}-${doneCount}` },
-        tmp,
+      const u = await viaCrm(() =>
+        o.uploads.addFile(
+          m.fileId ? { kind: 'version', target: m.fileId, name: 'manifest.json', type: 'application/json', clientKey: `cm-${KEY_SAFE(sid)}-${st.epoch}-${doneCount}` } : { kind: 'new', target: st.folder!, name: 'manifest.json', type: 'application/json', clientKey: `cm-${KEY_SAFE(sid)}-${st.epoch}-${doneCount}` },
+          tmp,
+        ),
       )
       m.uploadId = u.id
       m.parts = doneCount
@@ -543,6 +810,7 @@ export function createConversations(o: ConversationsOptions): Conversations {
         delete m.uploadId
       }
       dirty = true
+      uploaded(sid)
     } finally {
       rmSync(tmp, { force: true })
     }
@@ -599,7 +867,8 @@ export function createConversations(o: ConversationsOptions): Conversations {
   async function settleLost(sid: string, st: Sess, file: string, size: number) {
     const lost = st.parts.filter(p => p.lost && !p.done && !p.failed)
     if (!lost.length || !st.folder) return
-    const kids = (await o.drive.children(st.folder)).children
+    const folder = st.folder
+    const kids = (await viaCrm(() => o.drive.children(folder))).children
     for (const p of lost) {
       const there = kids.find(k => !k.isFolder && k.name === partName(p.n))
       if (there && there.size === p.to - p.from) {
@@ -614,13 +883,27 @@ export function createConversations(o: ConversationsOptions): Conversations {
         const tmp = path.join(partsDir, `${KEY_SAFE(sid)}-${p.epoch}-${p.n}-again.jsonl`)
         // With the session's tool ids (order oae15): an answer in this part to a phone call blanked in an earlier part is blanked again, so the
         // bytes are the same as the first time. (The ids added since belong to later calls, whose answers come later in the file.)
-        const sha256 = copyRange(file, p.from, p.to, tmp, new Set(st.hidden ?? []))
+        let again: string | CopyResult
+        try {
+          again = await copy(file, p.from, p.to, tmp, new Set(st.hidden ?? []))
+        } catch (e) {
+          rmSync(tmp, { force: true })
+          if (!isBoundary(e)) throw e
+          // The bytes of this part are not the file's rows any more (its ends fall inside a row): the same as bytes that changed.
+          p.failed = 'its bytes changed in the file on this PC'
+          trouble(sid, `${partName(p.n)} could not go again: ${p.failed}`)
+          delete p.lost
+          dirty = true
+          continue
+        }
+        const sha256 = typeof again === 'string' ? again : again.sha256
         try {
           if (sha256 !== p.sha256) {
             p.failed = 'its bytes changed in the file on this PC'
             trouble(sid, `${partName(p.n)} could not go again: ${p.failed}`)
           } else {
-            const u = await o.uploads.addFile({ kind: 'new', target: st.folder, name: partName(p.n), type: 'application/x-ndjson', clientKey: `cv-${KEY_SAFE(sid)}-${p.epoch}-${p.n}` }, tmp)
+            const u = await viaCrm(() => o.uploads.addFile({ kind: 'new', target: folder, name: partName(p.n), type: 'application/x-ndjson', clientKey: `cv-${KEY_SAFE(sid)}-${p.epoch}-${p.n}` }, tmp))
+            uploaded(sid)
             p.uploadId = u.id
             if (u.state === 'done') {
               p.done = true
@@ -639,18 +922,19 @@ export function createConversations(o: ConversationsOptions): Conversations {
     }
   }
 
-  async function lookAt(s: ConvSession) {
+  /** False when the session is waiting out a failure (F-456 A): nothing of it was done but looking at its uploads. */
+  async function lookAt(s: ConvSession): Promise<boolean> {
     const sid = s.sessionId
     const st = sessOf(s)
     follow(sid, st)
     const file = fileOf(sid)
-    if (!file) return
+    if (!file) return true
     let size: number
     try {
       size = statSync(file).size
     } catch {
       fileCache.delete(sid)
-      return
+      return true
     }
     const t = now()
     const v = seen.get(sid) ?? { size: -1, grewAt: t }
@@ -659,6 +943,8 @@ export function createConversations(o: ConversationsOptions): Conversations {
       v.size = size
     }
     seen.set(sid, v)
+    const h = hold.get(sid)
+    if (h && stillWaiting(h.until, h.wait)) return false
     await settleLost(sid, st, file, size)
     // The copy was replaced (shorter, or different before what was sent): a new epoch from its first byte.
     if (size < st.sent || (st.sent > 0 && st.mark !== markAt(file, st.sent))) {
@@ -693,18 +979,26 @@ export function createConversations(o: ConversationsOptions): Conversations {
     if (doneNow > 0 && (!m || m.parts !== doneNow) && !m?.uploadId && inFlight() < rules.maxInFlight && (!m || allUp || t - m.at >= rules.manifestEveryMs)) {
       await writeManifest(sid, st)
     }
+    return true
   }
 
   async function tickOnce() {
     if (closed || !o.on() || !o.signedIn()) return
+    // F-456 A: the CRM did not answer a moment ago (or the app waits out a 429): nothing is looked at, copied or asked until that wait is over.
+    if (stillWaiting(crmUntil, crmWait) || crmCooldown.active()) return
     for (const s of o.sessions()) {
       if (closed) break
+      // F-456 B: the loop runs between two sessions (a pass over 40 chats is 40 looks at files).
+      await nextTurn()
       try {
-        await lookAt(s)
+        const looked = await lookAt(s)
         const v = seen.get(s.sessionId)
-        if (v?.error) delete v.error
+        if (looked && v?.error) delete v.error
       } catch (e) {
+        if (closed) break
         trouble(s.sessionId, e instanceof Error ? e.message : String(e))
+        // The CRM does not answer: the other sessions would meet the same, each after a copy of its own.
+        if (failed(s.sessionId, e)) break
       }
     }
     save()

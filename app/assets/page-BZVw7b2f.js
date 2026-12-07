@@ -1,0 +1,1 @@
+import{i as e}from"./navigation-B3sNilfo.js";function t(){e(`/wpages`)}export{t as default};
