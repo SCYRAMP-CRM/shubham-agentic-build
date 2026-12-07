@@ -240,8 +240,12 @@ const REPLACED = 'the conversation file was replaced while its part was being co
  * A part that does not begin at the start of a row, or does not end at the end of one, in the file the copy read (the file was replaced after the part was cut, so its ends belong to another
  * version: the rest of a private row would be in the next part with no mark in it, and go out as an ordinary row). Nothing is kept of such a copy; the next pass cuts the part again.
  */
-const boundaryError = (what: string): Error => Object.assign(new Error(`the conversation file changed after its part was cut: ${what}; nothing of it is kept`), { partBoundary: true })
-const isBoundary = (e: unknown): boolean => !!e && typeof e === 'object' && (e as { partBoundary?: unknown }).partBoundary === true
+const boundaryError = (what: string, side: 'start' | 'end'): Error => Object.assign(new Error(`the conversation file changed after its part was cut: ${what}; nothing of it is kept`), { partBoundary: side })
+const boundarySide = (e: unknown): 'start' | 'end' | null => {
+  const side = e && typeof e === 'object' ? (e as { partBoundary?: unknown }).partBoundary : undefined
+  return side === 'start' || side === 'end' ? side : null
+}
+const isBoundary = (e: unknown): boolean => boundarySide(e) !== null
 /** readAt, from the file whose identity is `ident` only: another file there (a replacement) throws, and nothing is read from it. */
 function readSame(file: string, from: number, length: number, ident: string): Buffer {
   const fd = openSync(file, 'r')
@@ -413,7 +417,7 @@ function* copySteps(file: string, from: number, to: number, out: string, hidden:
   // The byte before the part is a line end (a part starts at a row's start), read from the file the copy started on.
   if (from > 0) {
     const before = readSame(file, from - 1, 1, ident)
-    if (before.length !== 1 || before[0] !== 0x0a) throw boundaryError('the part does not begin at the start of a row')
+    if (before.length !== 1 || before[0] !== 0x0a) throw boundaryError('the part does not begin at the start of a row', 'start')
   }
   const hash = createHash('sha256')
   mkdirSync(path.dirname(out), { recursive: true })
@@ -458,7 +462,7 @@ function* copySteps(file: string, from: number, to: number, out: string, hidden:
       yield chunk.length
     }
     // A last row with no line end: a part always ends with one (partEnd cuts just after a newline), so this part's end is not where the file it was cut from ends a row: refused, never sent.
-    if (carry.length) throw boundaryError('the part does not end at the end of a row')
+    if (carry.length) throw boundaryError('the part does not end at the end of a row', 'end')
     // The mark of this end of the file, from the same file as every step (a file put in its place since throws): what the next pass compares to know the file is still this one.
     const mark = markSame(file, to, ident)
     return { sha256: hash.digest('hex'), mark }
@@ -546,7 +550,9 @@ export function createConversations(o: ConversationsOptions): Conversations {
   const fileCache = new Map<string, string>()
   const copy = o.copy ?? ((file, from, to, out, hidden) => copyPartAsync(file, from, to, out, hidden, { ...COPY_PACE, stop: () => closed }))
   /** F-456 A, in memory only: per session, when it may be tried again after a failure (`step` counts the failures since a part went up); and when the CRM may be asked again. */
-  const hold = new Map<string, { until: number; step: number; wait: number }>()
+  const hold = new Map<string, { until: number; step: number; wait: number; crm: boolean; down: boolean; at: number }>()
+  /** When something last went up (any session): a session that met the CRM not answering, and meets it again after that, has its own trouble. */
+  let lastUploadAt = -Infinity
   let crmFails = 0
   let crmUntil = 0
   let crmWait = 0
@@ -625,12 +631,18 @@ export function createConversations(o: ConversationsOptions): Conversations {
   }
   const waitText = (ms: number) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : `${Math.round(ms / 1000)} s`)
   /**
-   * A part (or manifest) of this session went up: its waits start over, and so do the CRM's if it had any. A session that waits after ITS OWN failure is not let go by another session's success (the
-   * second review: a session that fails every time, let go at every success of a healthy one, set the CRM's wait going again at each pass and held the healthy one up): it waits its own wait, and
-   * its steps go on doubling.
+   * A part (or manifest) of this session went up: its waits start over, and so do the CRM's if it had any. The CRM answered, so every session that waits only because it met the CRM not answering is
+   * let go at once (the third review, LOW2: after an outage each of them waited its own doubled wait, up to 45 min, with the CRM back); its steps stay, so that one that meets it again is known.
+   * A session that waits after ITS OWN failure (a refusal, a bug) is not let go by another session's success: it waits its own wait, and its steps go on doubling (the second review).
    */
   function uploaded(sid: string) {
     hold.delete(sid)
+    for (const h of hold.values()) {
+      if (!h.crm) continue
+      h.until = 0
+      h.crm = false
+    }
+    lastUploadAt = now()
     if (crmFails) o.log?.info('conversations: the CRM answers again')
     crmFails = 0
     crmUntil = 0
@@ -640,12 +652,15 @@ export function createConversations(o: ConversationsOptions): Conversations {
   function failed(sid: string, e: unknown) {
     const prev = hold.get(sid)
     const step = prev ? prev.step + 1 : 0
-    const down = crmDown(e)
+    const looksDown = crmDown(e)
+    // It met the CRM not answering before, something went up AFTER that (the CRM answers others), and it meets it again: this is one request the CRM cannot answer: that session's own trouble.
+    const again = looksDown && !!prev?.down && lastUploadAt > prev.at
+    const down = looksDown && !again
     const sessionWait = Math.min(rules.failWaitMs * 2 ** Math.min(step, 40), rules.failWaitCapMs)
     const wait = down ? Math.min(rules.crmWaitMs * 2 ** Math.min(crmFails, 40), rules.crmWaitCapMs) : 0
     // The session that met the CRM not answering waits its own wait AFTER the CRM's: when the CRM's is over, another session asks first (a request of this one may be what the CRM cannot answer: with
-    // both waits ending together this one was tried first at every pass and held up every other session, the second review's head of line). A success of another session starts everything over.
-    hold.set(sid, { until: now() + wait + sessionWait, step, wait: wait + sessionWait })
+    // both waits ending together this one was tried first at every pass and held up every other session, the second review's head of line). A success of another session lets it go (uploaded).
+    hold.set(sid, { until: now() + wait + sessionWait, step, wait: wait + sessionWait, crm: down, down: looksDown, at: now() })
     if (!down) return false
     crmFails++
     crmUntil = now() + wait
@@ -736,6 +751,12 @@ export function createConversations(o: ConversationsOptions): Conversations {
       made = await copy(file, from, to, tmp, hidden)
     } catch (e) {
       rmSync(tmp, { force: true })
+      // The saved position is not at a row's start in the file as it is now (a position saved by a build whose part ended inside a row, with a mark that still matches, or a file replaced since the mark
+      // was looked at): it can never be the start of a part, so the file goes up again from its first byte (the third review, LOW1), not refused at every pass for ever.
+      if (from > 0 && boundarySide(e) === 'start') {
+        restartEpoch(sid, st, `its saved position ${from} is inside a row of its file on this PC`)
+        return
+      }
       throw e
     }
     const sha256 = typeof made === 'string' ? made : made.sha256
@@ -922,6 +943,19 @@ export function createConversations(o: ConversationsOptions): Conversations {
     }
   }
 
+  /** A new epoch: the file goes up again from its first byte, through the gate (what was sent before is the last epoch's). */
+  function restartEpoch(sid: string, st: Sess, why: string) {
+    o.log?.info(`conversations: chat ${sid.slice(0, 8)}: ${why}; it goes up again from its first byte (epoch ${st.epoch + 1})`)
+    st.epoch++
+    st.sent = 0
+    delete st.mark
+    // Order oae15, REVIEW-4: the memory of the calls blanked so far (`hidden`) is KEPT. The new epoch sees the calls of the file again from its
+    // first byte, but a file that was rewritten may hold an answer whose call went up in an earlier part (or epoch): clearing the memory
+    // would let that answer out unblanked, while keeping it can only blank MORE rows (the ids are only added to, newest HIDDEN_KEEP).
+    if (st.manifest) st.manifest.parts = -1
+    dirty = true
+  }
+
   /** False when the session is waiting out a failure (F-456 A): nothing of it was done but looking at its uploads. */
   async function lookAt(s: ConvSession): Promise<boolean> {
     const sid = s.sessionId
@@ -947,16 +981,7 @@ export function createConversations(o: ConversationsOptions): Conversations {
     if (h && stillWaiting(h.until, h.wait)) return false
     await settleLost(sid, st, file, size)
     // The copy was replaced (shorter, or different before what was sent): a new epoch from its first byte.
-    if (size < st.sent || (st.sent > 0 && st.mark !== markAt(file, st.sent))) {
-      o.log?.info(`conversations: chat ${sid.slice(0, 8)}: its file on this PC was replaced; it goes up again from its first byte (epoch ${st.epoch + 1})`)
-      st.epoch++
-      st.sent = 0
-      delete st.mark
-      // Order oae15: the new epoch sees every call again, in order, from its first byte.
-      delete st.hidden
-      if (st.manifest) st.manifest.parts = -1
-      dirty = true
-    }
+    if (size < st.sent || (st.sent > 0 && st.mark !== markAt(file, st.sent))) restartEpoch(sid, st, 'its file on this PC was replaced')
     const waiting = size - st.sent
     if (waiting <= 0) {
       delete v.waitingSince
