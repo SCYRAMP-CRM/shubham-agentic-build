@@ -1,1 +1,0 @@
-import{i as e}from"./navigation-CRPD7uI7.js";function t(){e(`/goals`)}export{t as default};

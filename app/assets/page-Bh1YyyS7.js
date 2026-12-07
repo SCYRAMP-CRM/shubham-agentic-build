@@ -1,0 +1,1 @@
+import{i as e}from"./navigation-BSeSPf1H.js";function t(){e(`/wpages`)}export{t as default};

@@ -18,6 +18,11 @@ export const THREAD_CUT_WORD = 300
 export const THREAD_ANSWERS_PER_PROMPT = 30
 /** The most characters in all the answers of one read: past it the next prompts say so instead of showing text. */
 export const THREAD_VIEW_MAX = 400_000
+/**
+ * A prompt older than the FIRST message of a conversation file by more than this cannot be in that file: the chat was in an older session when it was sent (a chat that is stopped takes a minute or so to start again, so the
+ * line is far wider than that). This is how the same words said in an older session and again in the current one ("continue") are told apart; inside one session the order in time decides, as it always did.
+ */
+export const THREAD_SESSION_GAP_MS = 10 * 60_000
 /** A prompt is recorded a moment BEFORE the chat writes it into its conversation (and clocks differ a little): a message up to this long before the prompt's own time still counts as it. */
 export const THREAD_SLACK_MS = 15_000
 
@@ -143,6 +148,8 @@ export function matchPrompts(prompts: readonly Prompt[], items: readonly ThreadI
     if (it.kind === 'user' && !byId.has(it.id)) byId.set(it.id, i)
   })
   const order = [...prompts].sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.n - b.n)
+  // the time of the first message this file holds (when it has times): a prompt sent long before it was sent to an older session, so its message is not here
+  const start = items.reduce<number | null>((first, it) => (first === null && it.at !== null ? it.at : first), null)
   for (const p of order) {
     if (p.state === 'not-delivered') continue
     let at = -1
@@ -150,14 +157,15 @@ export function matchPrompts(prompts: readonly Prompt[], items: readonly ThreadI
       at = byId.get(p.importKey) ?? -1
     } else {
       const from = Date.parse(p.at) - THREAD_SLACK_MS
+      // sent before this session began: its message is in an older file ("continue" said in an old session and again in this one must not take this session's message)
+      if (start !== null && Date.parse(p.at) < start - THREAD_SESSION_GAP_MS) continue
       for (const i of typed) {
         if (taken.has(i)) continue
         const t = items[i]!.at
         if (t !== null && t < from) continue
-        if (sameText(items[i]!, p)) {
-          at = i
-          break
-        }
+        if (!sameText(items[i]!, p)) continue
+        at = i
+        break
       }
     }
     if (at < 0) continue
