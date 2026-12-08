@@ -38,6 +38,8 @@ export interface DepRow {
   fix: string | null
   /** What that command needs: 'admin' (an administrator PowerShell), 'sudo', 'none' (the person's own account), 'person' (only the person can, e.g. a sign-in). */
   fixRights: 'admin' | 'sudo' | 'none' | 'person' | null
+  /** F-467: a button the page may show on this PC's OWN list for the owner ("Install the app's copy"). The only one there is; the route does the work (agent/tools/routes.ts), never the page. */
+  action?: 'install-codex'
 }
 
 export interface PcDepsReport {
@@ -87,6 +89,7 @@ function cleanRow(raw: unknown): DepRow | null {
     // A fix may be a few commands on one line; it is shown as text to copy, never run from the page.
     fix: plainOrNull(raw.fix, 1200),
     fixRights: ['admin', 'sudo', 'none', 'person'].includes(String(raw.fixRights)) ? (raw.fixRights as DepRow['fixRights']) : null,
+    ...(raw.action === 'install-codex' ? { action: 'install-codex' as const } : {}),
   }
 }
 

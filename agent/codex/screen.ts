@@ -15,7 +15,7 @@
 // Codex 0.163.0 drew no rule lines around its input (Claude's box is rule, line, rule), so the "menu replaced the input box" test Claude's screen uses does not apply: a menu
 // is a numbered option under the cursor, or one of the menu footers, near the bottom of the screen.
 //
-// F-464 (8 Dec 2026, read from the Vivek chats on DESKTOP-V4QLGML, Codex 0.167): the box now IS drawn like Claude's, a full-width rule above and below the prompt line, and the footer grew a row:
+// F-464 (8 Dec 2026, read from the Vivek chats on DESKTOP-V4QLGML, whose Codex is codex-cli 0.174.0 per Agent 17): the box now IS drawn like Claude's, a full-width rule above and below the prompt line, and the footer grew a row:
 //   idle      ──────────────────────────────────────────────────────────
 //             › Ask Codex to do anything
 //             ──────────────────────────────────────────────────────────
@@ -39,7 +39,7 @@ const MENU_FOOTER = /(?:press\s+)?enter\s+to\s+(?:confirm|select|continue)|esc(?
 const INPUT_LINE = /^\s*[›❯»](?!\s*\d{1,2}\.\s)\s?(.*)$/
 const PLACEHOLDER = /^Ask Codex to do anything$/i
 const COMPOSER_FOOTER = /^\s*(?:GPT-[\w.-]+|←\s*for\s+agents\b|\?\s*for shortcuts|tab\s+to\s+queue\s+message\b)/i
-/** A full-width rule of the box drawing characters (Codex 0.167 draws one above and one below its input line). Never typed text: a person's own row of eight box-drawing characters is the one case it could be, and it is then only left out of the draft, never added to it. */
+/** A full-width rule of the box drawing characters (the Codex of the Vivek chats, 0.174.0 per Agent 17, draws one above and one below its input line). Never typed text: a person's own row of eight box-drawing characters is the one case it could be, and it is then only left out of the draft, never added to it. */
 const RULE_LINE = /^\s*[\u2500-\u257f]{8,}\s*$/
 /** What Codex prints after the footer rows: the status tail of a footer row ("78% context left", "⚠ 2 warnings · f2 to view"). */
 const FOOTER_STATUS = /^\s*.*\b(?:context left|tokens left|f2 to view)\b/i
@@ -130,7 +130,7 @@ function composerFrame(lines: readonly string[]): { index: number; footer: numbe
  */
 export function ownedComposerTail(lines: readonly string[], pasted: string): { text: string; collapsed: false } | null {
   if (menuOnScreen(lines)) return null
-  // The footer is the block of footer rows at the bottom (blank rows and the box's rule left out): its FIRST row is where the draft ends. Codex 0.167 has two of them ("GPT-… · cwd · title", then "← for agents · ? for shortcuts").
+  // The footer is the block of footer rows at the bottom (blank rows and the box's rule left out): its FIRST row is where the draft ends. That Codex has two of them ("GPT-… · cwd · title", then "← for agents · ? for shortcuts").
   let footer = -1
   // F-464: rows of a WRAPPED footer row sit below the model row and above the shortcuts row (or at the very bottom: with a draft typed, Codex leaves the shortcuts row out). Going up they are held as `pending`, and they belong to the footer
   // only when a footer row is found above them; once the model row is reached nothing above it is part of the footer, so the draft's own rows are never taken for a wrap.
@@ -151,7 +151,8 @@ export function ownedComposerTail(lines: readonly string[], pasted: string): { t
       continue
     }
     // A status row BELOW the footer rows ("78% context left") belongs to them; one above them is a row of the draft.
-    if (footer < 0 && FOOTER_STATUS.test(l)) continue
+    // (rows held above it are not the wrap of the model row when a status row sits between: composerFrame ends the wrap at a status row, so the proof must too)
+    if (footer < 0 && FOOTER_STATUS.test(l)) { if (pending > 0) break; continue }
     if (!model && pending < FOOTER_WRAP_MAX && !notWrapped(l)) { pending++; continue }
     break
   }

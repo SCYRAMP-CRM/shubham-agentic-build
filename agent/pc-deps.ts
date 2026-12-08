@@ -1,5 +1,5 @@
 import type { Duplex } from 'node:stream'
-import { cleanDepsReport, PC_DEPS_PREFIX, PC_DEPS_PROTOCOL, PC_DEPS_STREAM, unknownDepsReport, type PcDepsReport } from '../shared/pc-deps.ts'
+import { cleanDepsReport, PC_DEPS_PREFIX, PC_DEPS_PROTOCOL, PC_DEPS_STREAM, unknownDepsReport, type DepRow, type PcDepsReport } from '../shared/pc-deps.ts'
 import { apiError, type ApiMount, type MountRequest } from './api.ts'
 import { answerOnce, exchange } from './pc-ports.ts'
 import type { readDeps } from './pc-deps-read.ts'
@@ -11,6 +11,12 @@ import type { readDeps } from './pc-deps-read.ts'
 const ID = /^[a-z0-9]{16}$/
 const obj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 const KEEP_MS = 60_000
+/** F-467: the Install button acts on the PC the page is open on, so another PC's list (asked over its link) never offers it. */
+const withoutAction = (r: DepRow): DepRow => {
+  const copy = { ...r }
+  delete copy.action
+  return copy
+}
 
 export interface PcDepsOptions {
   selfId: string
@@ -61,7 +67,7 @@ export function createPcDeps(o: PcDepsOptions): PcDeps {
     try {
       const report = cleanDepsReport(await exchange(stream, { protocol: PC_DEPS_PROTOCOL, targetId: id, fresh }, o.timeoutMs ?? 14_000), id)
       if (report.connection !== 'online') throw new Error('not an answer from that PC')
-      return report
+      return { ...report, rows: report.rows.map(withoutAction) }
     } catch {
       return unknownDepsReport(id, 'offline', `${pc.name} did not answer about its dependencies. Refresh to ask again.`)
     } finally {

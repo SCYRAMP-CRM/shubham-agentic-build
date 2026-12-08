@@ -7,6 +7,10 @@ import { createPcDeps, PC_DEPS_STREAM } from './pc-deps.ts'
 import { createPcSetupRun, PC_SETUP_STREAM } from './pc-setup-run.ts'
 import { createPcDesktop } from './pc-desktop.ts'
 import { readDeps } from './pc-deps-read.ts'
+import { CODEX_PIN } from '../shared/tool-versions.ts'
+import { installPinned } from './tools/install.ts'
+import { toolsRoot } from './tools/pinned.ts'
+import { createPcTools } from './tools/routes.ts'
 import { findClaude, loadNodePty } from './agentic/chats.ts'
 import { BRIDGE_REQUIREMENTS } from './codex-claude/requirements.ts'
 import { defaultEngines } from './browser/host.ts'
@@ -748,7 +752,7 @@ export async function startAgent(config: Config, log: Logger = rootLog, extras: 
         listDir: sshDeps.listDir,
         tailscale: tailscaleRunner,
         claude: claudeInfo,
-        codex: codex ? { path: codex.path, version: codex.version } : null,
+        codex: codex ? { path: codex.path, version: codex.version, ...(codex.source ? { source: codex.source } : {}), ...(codex.pinnedProblem ? { pinnedProblem: codex.pinnedProblem } : {}) } : null,
         codexHome: path.join(paths.agent, 'codex', 'home'),
         bridge: { claude: BRIDGE_REQUIREMENTS.claude, codex: BRIDGE_REQUIREMENTS.codex },
         browsers: defaultEngines(),
@@ -1385,7 +1389,7 @@ export async function startAgent(config: Config, log: Logger = rootLog, extras: 
       const available = extras.newerBuild?.() ?? null
       return current === null && available === null ? null : { current, available }
     }
-    api = await startApi({ port: ports.api, token, actions, onClients, auth, access: featureAccess, buildBadge, log: log.child('api'), mounts: [pcBuild.mount, pcPorts.mount, sshTerm.mount, pcResources.mount, pcDeps.mount, pcSetupRun.mount, pcDesktop.mount,createPhoneAppsMount({ auth, log: log.child('phone-apps') }), createCpuProfileMount({ dir: paths.agent, log: log.child('diag') }), agentic?.mount ?? agenticOff(),...(agentic ? [agentic.voiceMount, agentic.crmFiles.mount, agentic.browserMount,
+    api = await startApi({ port: ports.api, token, actions, onClients, auth, access: featureAccess, buildBadge, log: log.child('api'), mounts: [pcBuild.mount, pcPorts.mount, sshTerm.mount, pcResources.mount, pcDeps.mount, pcSetupRun.mount, createPcTools({ auth, installCodex: () => installPinned({ root: toolsRoot(), pin: CODEX_PIN, ownVersion: () => findCodex(process.env, { pinned: false })?.version ?? null, log: log.child('tools') }), log: log.child('tools') }).mount, pcDesktop.mount,createPhoneAppsMount({ auth, log: log.child('phone-apps') }), createCpuProfileMount({ dir: paths.agent, log: log.child('diag') }), agentic?.mount ?? agenticOff(),...(agentic ? [agentic.voiceMount, agentic.crmFiles.mount, agentic.browserMount,
       createMcpCatalogMount({ registryFile: path.join(paths.agent, 'agentic', 'mcp-servers.json'), pc: () => ({ id: identity.id, name: config.name }), auth })] : []), ...(whatsapp ? [whatsapp.mount] : []), createWhatsAppBackendProxy({ dir: waBackendDir, backend: () => waBackend?.view() ?? waBackendOffView, assistantTools: () => waAssistant, sends: waSends, notes: waNotes }), ...(agentic ? [createWhatsAppCrm({ auth, proxy: agentic.crmProxy, log: log.child('wa-crm') })] : []), ...(extras.mounts ?? [])] })
   } catch (e) {
     await stopAll()

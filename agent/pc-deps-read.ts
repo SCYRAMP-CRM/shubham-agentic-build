@@ -1,5 +1,6 @@
 import path from 'node:path'
-import { meetsRange, type DepRow, type DepState, type PcDepsReport } from '../shared/pc-deps.ts'
+import { compareSemver, meetsRange, type DepRow, type DepState, type PcDepsReport } from '../shared/pc-deps.ts'
+import { CODEX_PIN, pinProblems, platformKey, type ToolPin } from '../shared/tool-versions.ts'
 import { depFix, type FixContext, type FixOs } from './pc-deps-fixes.ts'
 import type { SshFacts } from './pc-ssh-read.ts'
 import { speechPaths } from './speech/paths.ts'
@@ -37,7 +38,10 @@ export interface DepsReadDeps {
   tailscale(args: string[]): Promise<{ code: number; stdout: string; stderr: string }>
   /** Claude Code's path and version (asked alongside the other checks). */
   claude(): Promise<{ path: string | null; version: string | null }>
-  codex: { path: string; version: string | null } | null
+  /** `source` and `pinnedProblem` come from findCodex (F-467): 'pinned' is the app's own copy, the others are the PC's own. */
+  codex: { path: string; version: string | null; source?: 'env' | 'pinned' | 'path' | 'local'; pinnedProblem?: string } | null
+  /** F-467: what this build pins for Codex (left out: the real pin). A pin that is not complete for this PC's system offers no Install. */
+  codexPin?: ToolPin
   /** The app's Codex home (CODEX_HOME for its Codex chats). */
   codexHome: string
   /** What Codex in Claude Code needs exactly (codex-claude/requirements.ts), said in the notes. */
@@ -187,11 +191,35 @@ export async function readDeps(d: DepsReadDeps): Promise<Pick<PcDepsReport, 'os'
     note: !claude.path ? 'The agents’ chats run in it.' : claude.version ? null : 'Found, but `claude --version` did not answer.',
     fixId: claude.path && claude.version ? null : 'claude',
   }))
+  // F-467 S1: the app's OWN pinned copy comes first, the PC's own copy is the visible fallback (works, but it can change by itself).
+  const pin = d.codexPin ?? CODEX_PIN
+  const pinKey = platformKey(d.platform, d.arch)
+  const canPin = pinKey !== null && pinProblems(pin, pinKey).length === 0
+  const codexVersion = d.codex?.version ?? null
+  const own = d.codex?.source === 'pinned'
+  const ownCurrent = own && codexVersion === pin.version
+  // Never a downgrade (Lead, 8 Dec 2026): a copy NEWER than this build's pin is left as it is, said in words, with no Install button.
+  const newer = !!codexVersion && compareSemver(codexVersion, pin.version) > 0
+  const offer = canPin && !ownCurrent && !newer
+  const codexNote = !d.codex
+    ? `Agents whose engine is Codex run in it.${canPin ? ` Install the app's copy (${pin.version}) to put it on this PC.` : ''}`
+    : !codexVersion
+      ? 'Found, but `codex --version` did not answer.'
+      : ownCurrent
+        ? "This is the app's own copy (pinned by this build), kept apart from the PC's own."
+        : newer
+          ? `This PC is newer: ${own ? "the app's own copy" : "its own Codex"} is ${codexVersion} and this build pins ${pin.version}. Nothing is installed, so it is never put back to an older one.`
+          : own
+            ? `This build pins Codex ${pin.version}; the app's own copy here is ${codexVersion}. Install it to switch.`
+            : canPin
+              ? `Using this PC's own Codex, not the app's own copy: it works, but it can change by itself. Install the app's copy (${pin.version}) to pin it.${d.codex.pinnedProblem ? ` ${d.codex.pinnedProblem}` : ''}`
+              : d.codex.pinnedProblem ?? null
   rows.push(row({
-    id: 'codex', group: 'chats', name: 'Codex CLI', required: `any (Codex in Claude Code: exactly ${d.bridge.codex})`, installed: d.codex?.version ?? null, where: d.codex?.path ?? null,
-    state: !d.codex ? 'missing' : d.codex.version ? 'ok' : 'broken',
-    note: !d.codex ? 'Agents whose engine is Codex run in it.' : d.codex.version ? null : 'Found, but `codex --version` did not answer.',
-    fixId: d.codex?.version ? null : 'codex',
+    id: 'codex', group: 'chats', name: 'Codex CLI', required: `${canPin ? `the app's own copy ${pin.version}, else ` : ''}any (Codex in Claude Code: exactly ${d.bridge.codex})`, installed: codexVersion, where: d.codex?.path ?? null,
+    state: !d.codex ? 'missing' : !codexVersion ? 'broken' : offer ? 'outdated' : 'ok',
+    note: codexNote,
+    fixId: codexVersion ? null : 'codex',
+    ...(offer ? { action: 'install-codex' as const } : {}),
   }))
   const homeThere = await d.exists(d.codexHome)
   const configThere = homeThere && (await d.exists(P.join(d.codexHome, 'config.toml')))

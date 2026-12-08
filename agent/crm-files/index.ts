@@ -9,7 +9,7 @@ import type { CrmSession } from '../claude/crm.ts'
 import { createWinMount } from './mount-win.ts'
 import { crmFilesMount, type CrmFilesStaff, type CrmUsersControl } from './routes.ts'
 import { usersFilesSetting, usersFolderFile } from './users-space.ts'
-import { createCrmFiles, downloadViaFile, marketingFolderFile, type CrmClient, type CrmFilesService, type MountDriver } from './service.ts'
+import { createCrmFiles, downloadViaFile, listModeFile, marketingFolderFile, type CrmClient, type CrmFilesService, type MountDriver } from './service.ts'
 import { CRM_FILES_MAX_UPLOAD, type CrmDriveMethodSetting } from '../../shared/crm-files.ts'
 import { driveLabel } from './drive-label.ts'
 import { UPLOAD_SETTINGS_FILE } from './upload-settings.ts'
@@ -149,7 +149,7 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
   const bytes = existsSync(path.join(o.dir, BYTES_CACHE_OFF_FILE)) ? null : createByteCache({ dir: path.join(o.dir, 'crm-cache'), maxBytes: () => bytesCacheMaxBytes(o.dir), log: o.log })
   // F-415: what is syncing now and what has synced (this PC's own; the Sync tab of /drive reads it through GET sync/log, owner only): <state>/crm-sync-log.json.
   const syncLog = createSyncLog({ file: path.join(o.dir, 'crm-sync-log.json'), log: o.log })
-  const service = createCrmFiles({ client, mountDriver: driver, usersFolder, usersFiles: () => usersSetting.get(), spoolDir: path.join(o.dir, 'crm-spool'), syncLog, openFolder: openFolderHere, log: o.log, maxUpload: () => uploadsRef?.maxSize() ?? CRM_FILES_MAX_UPLOAD, downloadVia: downloadViaFile(o.dir), pins: () => pinsRef, marketingFolder: marketingFolderFile(o.dir), bytes, sizesFile: path.join(o.dir, 'crm-sizes.json'), metaFile: path.join(o.dir, 'crm-meta.json') })
+  const service = createCrmFiles({ client, mountDriver: driver, usersFolder, usersFiles: () => usersSetting.get(), spoolDir: path.join(o.dir, 'crm-spool'), syncLog, openFolder: openFolderHere, log: o.log, maxUpload: () => uploadsRef?.maxSize() ?? CRM_FILES_MAX_UPLOAD, downloadVia: downloadViaFile(o.dir), listMode: listModeFile(o.dir), pins: () => pinsRef, marketingFolder: marketingFolderFile(o.dir), bytes, sizesFile: path.join(o.dir, 'crm-sizes.json'), metaFile: path.join(o.dir, 'crm-meta.json') })
   serviceRef = service
   const pins = createPinsHost({ dir: path.join(o.dir, 'crm-pins'), tree: (pinned, opt) => service.pinTree({ pinned, ...(opt?.periodic ? { periodic: true } : {}) }), fetchBytes: (id, start, length) => service.fileBytes(id, start, length), log: o.log })
   pinsRef = pins
@@ -180,7 +180,7 @@ export function createCrmFilesModule(o: CrmFilesModuleOptions): CrmFilesModule {
         request: (method, sub, init) => o.proxy.requestAs(login, method, sub, init),
         session: () => ({ signedIn: true, name: login.name, username: login.username }),
       }
-      const made = createCrmFiles({ client, usersFolder, usersFiles: () => usersSetting.get(), syncLog: personLogs.bound(person.id), log: o.log, maxUpload: () => uploadsRef?.maxSize() ?? CRM_FILES_MAX_UPLOAD, downloadVia: downloadViaFile(o.dir) })
+      const made = createCrmFiles({ client, usersFolder, usersFiles: () => usersSetting.get(), syncLog: personLogs.bound(person.id), log: o.log, maxUpload: () => uploadsRef?.maxSize() ?? CRM_FILES_MAX_UPLOAD, downloadVia: downloadViaFile(o.dir), listMode: listModeFile(o.dir) })
       staffs.delete(key)
       if (staffs.size >= STAFF_SERVICES) staffs.delete(staffs.keys().next().value!)
       staffs.set(key, { cookie: session.cookie, service: made })

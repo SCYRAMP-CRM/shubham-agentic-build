@@ -124,6 +124,11 @@ export interface UsersCtx {
   mayUpload(): Promise<boolean>
   enabled(): boolean
   coolingDown(): boolean
+  /**
+   * F-464 (the CRM-load note): the CRM's list of files failed and is being waited on (the listing's own ladder, service.ts LISTING_RETRY_MS). The service counts it in `coolingDown` (the first look of the feature detection and the role's
+   * refresh are not made), and `tree` asks for nothing either (state 'unknown': what is placed of Users is held, as for any look that failed). Left out (tests, older callers): never.
+   */
+  listingDown?(): boolean
   /** What the service knows of the tree changed (its generation moves, so a drive drops its kept listings). */
   changed(): void
   error(status: number, code: CrmFilesErrorCode, message: string): Error
@@ -821,6 +826,8 @@ export function createUsersSpace(ctx: UsersCtx): UsersSpace {
     const m = await ready()
     // switched off, or the CRM said this account has no personal space: "off"; anything else (not asked yet, the CRM busy or not reached): "unknown", and nothing placed of it is touched
     if (!m) return none(!ctx.enabled() || on === false ? 'off' : 'unknown')
+    // F-464: the CRM's list of files is failing and waited on: nobody's space is asked for (the pass cannot use it: it stops on the list), and nothing placed of Users is touched ('unknown', never 'off')
+    if (ctx.listingDown?.()) return none('unknown')
     const { people, complete } = await peopleLook(m)
     const mayUp = await ctx.mayUpload()
     const maxAge = o.othersMaxAgeMs ?? USERS_OTHERS_MAX_AGE_MS

@@ -174,6 +174,14 @@ export interface CrmFilesOptions {
   metaFile?: string
   /** Tests: how long after a list the copy is written (ms; 2000 left out). */
   metaDelayMs?: number
+  /** Tests: the random number (0 to 1) the listing's wait is spread by (LISTING_JITTER); Math.random left out. */
+  random?: () => number
+  /**
+   * F-464 (the CRM's whole list of files, org/files?all=true, grew past the CRM's 6 MB reply limit and answers 502): how the list is read. 'auto' (left out): the whole list in one call; when it fails (a 5xx, or no answer) or comes back
+   * with more than PAGED_ABOVE_FILES (20,000) files it is read by PAGES (org/files?page=N&limit=200, merged) for PAGED_FOR_MS, then the one call is tried again; 'paged': always by pages; 'all': always the one call, as before.
+   * (index.ts: `listModeFile`, the files LIST_PAGED_FILE and LIST_ALL_FILE in the agent's state folder.)
+   */
+  listMode?: () => ListMode
 }
 
 /** o4fb7: a file bigger than this is not kept in the bytes cache (bytes). */
@@ -192,7 +200,22 @@ export const PASS_SHARE_MS = 45_000
  * failure in a row waits the next step, and the last repeats. Before this nothing remembered a failure, so every reader (the conversation copies every 5 s for each chat with something to send, the pins and the local sync every minute,
  * the spool, the pages) asked again at once, 2 or 3 calls each time: hundreds a minute in an outage. Exported for the tests.
  */
-export const LISTING_RETRY_MS = [5_000, 15_000, 45_000, 60_000]
+export const LISTING_RETRY_MS = [5_000, 15_000, 45_000, 60_000, 120_000, 300_000]
+/**
+ * F-464 (8 Dec 2026, the CRM-load note: the CRM answered 500/502/503/429 for days and every hub kept asking, 47-74 failed listings an hour of 3 calls each, the heaviest of them files?all=true): the ladder goes on to 2 and then
+ * 5 minutes (it was 60 s for ever), and each wait is spread by +/- LISTING_JITTER so the PCs do not knock in step. A person's own change, a sign-in and "Try again" still end the wait at once (invalidate); only the background readers wait.
+ */
+export const LISTING_JITTER = 0.2
+/** The longest a listing wait can be at all (the last step at its longest spread). The clock guard in load() is tighter: it uses the step JUST chosen, listingWaitMs(listFailures - 1, 1). */
+export const LISTING_MAX_WAIT_MS = Math.round(LISTING_RETRY_MS[LISTING_RETRY_MS.length - 1] * (1 + LISTING_JITTER))
+/** A clock stepped back by this much or less inside a wait (a time sync, a slew) is not the clock being set back: the wait stands (the guard allows the step just chosen at its longest spread, plus this). */
+export const LISTING_CLOCK_SLACK_MS = 5_000
+/** The wait after the `failures`-th failure in a row (0 for the first), spread by `r` (0 to 1: 0 is the shortest, 1 the longest, 0.5 exactly the step). */
+export function listingWaitMs(failures: number, r: number): number {
+  const step = LISTING_RETRY_MS[Math.min(Math.max(0, failures), LISTING_RETRY_MS.length - 1)]
+  const spread = Math.min(1, Math.max(0, Number.isFinite(r) ? r : 0.5))
+  return Math.round(step * (1 + (spread * 2 - 1) * LISTING_JITTER))
+}
 
 /**
  * oe692 (Shubham, 14 Nov 2026: "one more folder in the mounted drive called Marketing Projects"): the drive's top folder for the CRM's marketing projects. It is always there
@@ -210,6 +233,33 @@ export function marketingFolderFile(dir: string): () => boolean {
   const file = path.join(dir, MARKETING_FOLDER_OFF_FILE)
   return () => !existsSync(file)
 }
+
+/** F-464: how the CRM's list of files is read (see CrmFilesOptions.listMode). */
+export type ListMode = 'auto' | 'paged' | 'all'
+/** F-464: this file in the agent's state folder makes the list be read by pages always. */
+export const LIST_PAGED_FILE = 'crm-list-paged.on'
+/** F-464: this file in the agent's state folder keeps the OLD way (the whole list in one call, never by pages): it wins over LIST_PAGED_FILE. */
+export const LIST_ALL_FILE = 'crm-list-all.on'
+/** F-464: the setting as the agent reads it (looked at on every listing, so it takes effect at once): 'all' while LIST_ALL_FILE is in `dir`, else 'paged' while LIST_PAGED_FILE is, else 'auto'. */
+export function listModeFile(dir: string): () => ListMode {
+  const all = path.join(dir, LIST_ALL_FILE)
+  const paged = path.join(dir, LIST_PAGED_FILE)
+  return () => (existsSync(all) ? 'all' : existsSync(paged) ? 'paged' : 'auto')
+}
+/** F-464: a page of the CRM's list: 200 files (the CRM's own most; it clamps anything more), and the pages after the first come this many at once. */
+export const FILES_PAGE_LIMIT = 200
+export const FILES_PAGES_AT_ONCE = 4
+/** F-464: more pages than this is not a list of files (a broken or hostile answer); 1,000 pages = 200,000 files. */
+export const FILES_MAX_PAGES = 1000
+/**
+ * F-464: a whole list that ANSWERED with more files than this is too big for one call even when the CRM gzips it (20,000 files = ~14 MB of JSON): the next ones are read by pages. It was 5,000 (the CRM's 6 MB reply limit
+ * before it gzipped on 8 Dec 16:21, when 8,263 files = 1 call of 922 ms): 'auto' now pages only on a FAILURE (a 5xx, no answer, an inconsistent list) or on a list this big; 'paged' (crm-list-paged.on) is the lever for always.
+ */
+export const PAGED_ABOVE_FILES = 20_000
+/** F-464: how long 'auto' reads by pages once it has seen the one call fail or grow too big, before it tries the one call again. */
+export const PAGED_FOR_MS = 30 * 60_000
+/** F-464: a list read by pages costs a call for every 200 files (42 for 8,263): while reading by pages a list is believed for at least this long (a person who looks sooner is served it). */
+export const PAGED_FRESH_MS = 60_000
 
 /** o813f / o048b: the ways a file's bytes are read (see CrmFilesOptions.downloadVia). */
 export type DownloadVia = 'drive' | 'drive-big' | 'crm'
@@ -665,6 +715,8 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
   let loading: Promise<Snapshot> | null = null
   /** F-372: the listings that failed in a row, when the next one may be asked for, and the failure to say again until then. */
   let listFailures = 0
+  /** F-464: how many CRM calls the listing being tried (or the last one) made: 3, or 1 for a probe that failed (said in the log line of the failure). */
+  let listingCalls = 3
   let listRetryAt = 0
   let listFailure: CrmFilesError | null = null
   /** Who was signed in when that listing failed ('out' when nobody): a sign-out or a sign-in ends the remembered failure. */
@@ -673,6 +725,8 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     const s = client.session()
     return s.signedIn ? `in:${s.username ?? s.name ?? ''}` : 'out'
   }
+  /** F-464: the last listing failed (for the account that is signed in now) and no listing has answered since: what asks the CRM about the Users folder waits too. */
+  const listingDown = () => listFailures > 0 && listFailureFor === whoIsIn()
   let lastWrite: boolean | null = null
   let upload: { ok: boolean | null; at: number } = { ok: null, at: 0 }
   const groupCache = new Map<string, { at: number; groups: RawGroup[] }>()
@@ -746,7 +800,8 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
    * failure, exactly as before.
    */
   async function load(opts: { copyOk?: CopyOk; periodic?: boolean } = {}): Promise<Snapshot> {
-    if (snap && now() - snap.at < ttl) return snap
+    // F-464: a list read by pages costs a call for every 200 files: while it is read by pages a list is believed for PAGED_FRESH_MS at least (a person who changed something HERE has invalidate(): that one is read at once)
+    if (snap && now() - snap.at < freshMs()) return snap
     const copyOk = opts.copyOk
     /** A list for a reader that may have one of any age when the CRM's is not at hand: this run's ('any' only), else the copy from the disk. */
     const anyList = async (): Promise<Snapshot | null> => {
@@ -764,8 +819,9 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     }
     // F-372: after a listing that failed the CRM is not asked again for a while, by anyone. What readers get is what they got before, minus the calls: a listing not older than STALE_MS is served (as the refres
     // would have served it), anything older says the same failure again at once (F-451 step 1: but not to an open or a listing the person looks at, who have a list of any age).
-    // The clock was set back (Agent 14): no wait is longer than the last step, so one further off than that is the clock's doing and has ended. A sign-out or a sign-in ends it too.
-    if (listRetryAt - now() > LISTING_RETRY_MS[LISTING_RETRY_MS.length - 1] || (listRetryAt > 0 && listFailureFor !== whoIsIn())) forgetListingFailure()
+    // The clock was set back (Agent 14): no wait is longer than the step just chosen (at its longest spread: listFailures was counted after it, so that is step listFailures - 1), so one further off than that is the clock's doing and has ended:
+    // a clock set back minutes does not keep a 5 s step alive for ~305 s. A sign-out or a sign-in ends it too.
+    if (listRetryAt - now() > listingWaitMs(listFailures - 1, 1) + LISTING_CLOCK_SLACK_MS || (listRetryAt > 0 && listFailureFor !== whoIsIn())) forgetListingFailure()
     if (listRetryAt > now()) {
       if (snap && ttl > 0 && now() - snap.at < STALE_MS) return snap
       const any = await anyList()
@@ -790,13 +846,113 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     return fetchSnapshot()
   }
 
+  // ---- F-464: the whole list of files, in one call or by pages -------------------------------------------------------------------------------------------------
+  /** Until when (and for whom) 'auto' reads the list by pages. */
+  let pagedUntil = 0
+  let pagedFor = ''
+  /** The calls the files part of the last listing made (1 for the one call). */
+  let filesCalls = 1
+  const listMode = (): ListMode => o.listMode?.() ?? 'auto'
+  /** Reading by pages is on (a clock set back further than the wait itself is the clock's doing: it has ended). */
+  const pagedNow = () => pagedUntil - now() > 0 && pagedUntil - now() <= PAGED_FOR_MS && pagedFor === whoIsIn()
+  /** How long a list is believed before a reader fetches a fresh one behind it: `ttl`, and at least PAGED_FRESH_MS while the list is read by pages (ttl 0, the tests' way of always asking, stays 0). */
+  const freshMs = () => (ttl > 0 && (listMode() === 'paged' || (listMode() === 'auto' && pagedNow())) ? Math.max(ttl, PAGED_FRESH_MS) : ttl)
+  const pagedFor30 = () => {
+    pagedUntil = now() + PAGED_FOR_MS
+    pagedFor = whoIsIn()
+  }
+  /** The whole list failed in the way a list too big for the CRM's reply does: a 5xx (not 503: that is the CRM asking to be asked less, which the app waits out) or no answer at all. Not a sign-out, a refusal or a busy answer. */
+  const wholeListFailed = (e: unknown) => e instanceof CrmFilesError && e.code === 'crm-down' && e.message === CRM_FILES_REASONS.crmDown
+
+  /**
+   * The CRM's list by pages, merged. Page 1 says how many files there are (`total`) and how many pages (`totalPages`); the rest come FILES_PAGES_AT_ONCE at a time. The CRM orders by createdAt only, so files made in one second can swap or
+   * repeat across a page edge, and a file added during the walk moves every later page: so the merge is by id, and it counts as COMPLETE only when every page told the same total and the merged files are at least that many. Else the walk
+   * is made once more into the same merge (what a walk missed, the other mostly has); still short, the listing FAILS: a list that lacks files is never used (the folder would take them for removed). Any page that fails fails the listing.
+   */
+  async function pagedFiles(): Promise<{ files: unknown[] }> {
+    const rows = new Map<string, unknown>()
+    for (let walk = 1; walk <= 2; walk++) {
+      let total = -1
+      let same = true
+      let failed = false
+      const take = (r: unknown): number => {
+        const fl = isObject(r) && Array.isArray(r.files) ? r.files : null
+        const pg = isObject(r) && isObject(r.pagination) ? r.pagination : null
+        const t = pg ? num(pg.total) : null
+        const tp = pg ? num(pg.totalPages) : null
+        if (!fl || t === null || tp === null || t < 0 || tp < 0 || tp > FILES_MAX_PAGES) throw new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown)
+        if (total < 0) total = t
+        else if (total !== t) same = false
+        for (const f of fl) if (isObject(f) && text(f.id)) rows.set(text(f.id), f)
+        return tp
+      }
+      const ask = async (n: number) => {
+        filesCalls++
+        return getJson(`org/files?page=${n}&limit=${FILES_PAGE_LIMIT}`, 'the files')
+      }
+      const pages = take(await ask(1))
+      let next = 2
+      await Promise.all(
+        Array.from({ length: Math.max(0, Math.min(FILES_PAGES_AT_ONCE, pages - 1)) }, async () => {
+          while (!failed && next <= pages) {
+            const n = next++
+            try {
+              take(await ask(n))
+            } catch (e) {
+              failed = true
+              throw e
+            }
+          }
+        }),
+      )
+      if (same && rows.size >= total) return { files: [...rows.values()] }
+      speedLog.note(`crm list: by pages, walk ${walk} has ${rows.size} of ${total} files${same ? '' : ' (the total moved during the walk)'}${walk === 1 ? '; walking once more' : '; not used'}`)
+    }
+    throw new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown)
+  }
+
+  /** The files part of a listing: what org/files?all=true answers ({ files }), got in one call or by pages (see CrmFilesOptions.listMode). */
+  async function listFiles(): Promise<unknown> {
+    const mode = listMode()
+    filesCalls = 0
+    if (mode === 'paged') return pagedFiles()
+    if (mode === 'auto' && pagedNow()) return pagedFiles()
+    filesCalls = 1
+    let whole: unknown
+    try {
+      whole = await getJson('org/files?all=true', 'the files')
+    } catch (e) {
+      if (mode !== 'auto' || !wholeListFailed(e)) throw e
+      // too big for the CRM's reply (or the CRM is down: then the first page fails too and nothing is remembered): read it by pages in this same try, and go on doing so for a while
+      const r = await pagedFiles()
+      pagedFor30()
+      speedLog.note(`crm list: the whole list failed (${(e as CrmFilesError).crm ?? 'no answer'}), so it is read by pages for ${PAGED_FOR_MS / 60_000} min`)
+      return r
+    }
+    if (mode === 'auto') {
+      const n = isObject(whole) && Array.isArray(whole.files) ? whole.files.length : 0
+      if (n > PAGED_ABOVE_FILES) {
+        pagedFor30()
+        speedLog.note(`crm list: ${n} files in one call is near the CRM's reply limit, so the next lists are read by pages for ${PAGED_FOR_MS / 60_000} min`)
+      }
+    }
+    return whole
+  }
+
   function fetchSnapshot(): Promise<Snapshot> {
     loading ??= (async () => {
       const listStart = now()
       // F-451 step 1: the three calls go out TOGETHER (none needs another's answer: the grant only decides `writable`, applied once all have answered), so the wait is the slowest of them, not their sum (a CRM that
       // hangs cost 3 x 20 s before). What each answer means is as before, in the same order: a failed grant keeps the last answer (a sign-out stops the list), then the projects, then the files.
       const settle = <T>(p: Promise<T>) => p.then((v): { ok: true; v: T } => ({ ok: true, v }), (e: unknown): { ok: false; e: unknown } => ({ ok: false, e }))
-      const [grant, projectsAnswer, filesAnswer] = await Promise.all([settle(getJson('org/hierarchy-access/me', 'your access')), settle(getJson('org/projects', 'the projects')), settle(getJson('org/files?all=true', 'the files'))])
+      // F-464 (the CRM-load note): the try after a FAILED listing is a PROBE: ONE cheap call (the projects) goes first, and only when it answers does the rest go out (the access and the files, together, the way it always was). A CRM that is
+      // down is asked 1 call a try instead of 3, and never for the heavy files?all=true; the first listing (nothing failed before) and every one after a good answer go out as before, all three at once. A probe that answers adds one round trip.
+      const probing = listFailures > 0
+      listingCalls = probing ? 1 : 3
+      const probe = probing ? await settle(getJson('org/projects', 'the projects')) : null
+      if (probe && !probe.ok) throw probe.e
+      listingCalls = 3
+      const [grant, projectsAnswer, filesAnswer] = await Promise.all([settle(getJson('org/hierarchy-access/me', 'your access')), probe ?? settle(getJson('org/projects', 'the projects')), settle(listFiles())])
       // Who may write at all (the CRM's hierarchy grant); a failed call keeps the last answer rather than turning everything read-only for one slow reply.
       let writeCapable = lastWrite ?? false
       if (grant.ok) {
@@ -857,7 +1013,7 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
       if (who !== 'out') diskCopy = { user: who, org: s.org, snapshot: s, groups: diskCopy?.user === who ? diskCopy.groups : new Map() }
       saveCopy()
       gen++
-      speedLog.note(`crm list: ${files.length} files in ${projects.size} projects, 3 calls, ${Math.max(0, now() - listStart)} ms`)
+      speedLog.note(`crm list: ${files.length} files in ${projects.size} projects, ${2 + filesCalls} calls${filesCalls > 1 ? ' (files by pages)' : ''}, ${Math.max(0, now() - listStart)} ms`)
       warmSizes(s)
       return s
     })()
@@ -874,9 +1030,9 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
           } else {
             listFailure = e instanceof CrmFilesError ? e : new CrmFilesError(502, 'crm-down', CRM_FILES_REASONS.crmDown)
             listFailureFor = whoIsIn()
-            listRetryAt = now() + LISTING_RETRY_MS[Math.min(listFailures, LISTING_RETRY_MS.length - 1)]
+            listRetryAt = now() + listingWaitMs(listFailures, (o.random ?? Math.random)())
             listFailures += 1
-            speedLog.note(`crm list: failed (${listFailure.status} ${listFailure.code}), try ${listFailures}; not asked again for ${Math.round((listRetryAt - now()) / 1000)} s (what was listed before is served until then${snap ? '' : ': there is none, so reads fail'})`)
+            speedLog.note(`crm list: failed (${listFailure.status} ${listFailure.code}), try ${listFailures}; not asked again for ${Math.round((listRetryAt - now()) / 1000)} s (what was listed before is served until then${snap ? '' : ': there is none, so reads fail'})${listingCalls === 1 ? ' [1 call]' : ''}`)
           }
           throw e
         },
@@ -983,7 +1139,9 @@ export function createCrmFiles(o: CrmFilesOptions): CrmFilesService {
     session: () => client.session(),
     mayUpload,
     enabled: () => o.usersFolder?.() ?? false,
-    coolingDown: () => crmCooldown.active(),
+    // F-464: a listing that failed and is being waited on holds the Users folder's looks too (see UsersCtx.listingDown)
+    coolingDown: () => crmCooldown.active() || listingDown(),
+    listingDown,
     changed: () => {
       gen++
     },
