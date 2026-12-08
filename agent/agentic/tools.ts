@@ -787,6 +787,29 @@ export const TOOLS: ToolDef[] = [
       additionalProperties: false,
     },
   },
+  // F-464 (Shubham, 8 Dec 2026): a PC shares a link of its own, with no question. The owner's chats only; answered on the PC the chat runs on.
+  {
+    name: 'link_share',
+    description:
+      "Share a port of THIS PC (the PC your chat runs on, not the Server) on its Tailscale network, so a program you started here (a checklist, a dashboard, a test page) opens at https://<this pc>.<tailnet>.ts.net:<port> from the other devices of the tailnet. No question, no permission step: it is the owner's own PC. `port` is the port the program listens on (1024 to 65535, like 8765). The answer is what is true now: `status` 'shared' with the `url` that opens, 'pending' (saved; Tailscale is told within seconds: call it again to read the address) or 'waiting' (nothing listens on that port yet: it is saved and goes live by itself once a program listens there, so you may share first and start the program after). Only the devices of this tailnet can open it: it is NOT on the public internet and this tool cannot make it public (there is no public option; if he wants one he decides it himself outside this tool). A root address such as https://<pc>.<tailnet>.ts.net/ (port 443) is refused: share the program's own port. The app's own ports, debuggers, system services and this app's own page are refused with the reason. Calling it again for a shared port changes nothing. A program you start from this chat stops when the chat is stopped or restarted (the link then opens nothing until it runs again): say so to him if it matters.",
+    inputSchema: {
+      type: 'object',
+      properties: { port: { type: 'integer', minimum: 1, maximum: 65535, description: 'The port the program listens on, like 8765 (1024 and up; under 1024 and 443 are refused with the reason).' } },
+      required: ['port'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'link_unshare',
+    description:
+      "Stop sharing a port of THIS PC (the one link_share made). Only entries this app made are ever switched off; a hand-made Tailscale entry or the phone gate's is left alone and said so. If the port stays shared because he turned Share all on (on the Ports page), the answer says so. Calling it for a port that is not shared changes nothing.",
+    inputSchema: {
+      type: 'object',
+      properties: { port: { type: 'integer', minimum: 1, maximum: 65535, description: 'The port to stop sharing.' } },
+      required: ['port'],
+      additionalProperties: false,
+    },
+  },
   // Order o3963: a button for a PC's Control screen in the chat (shared/screen-bubble.ts); his tap opens it above the overlay chat.
   {
     name: 'show_screen',

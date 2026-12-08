@@ -43,6 +43,14 @@ const COMPOSER_FOOTER = /^\s*(?:GPT-[\w.-]+|←\s*for\s+agents\b|\?\s*for shortc
 const RULE_LINE = /^\s*[\u2500-\u257f]{8,}\s*$/
 /** What Codex prints after the footer rows: the status tail of a footer row ("78% context left", "⚠ 2 warnings · f2 to view"). */
 const FOOTER_STATUS = /^\s*.*\b(?:context left|tokens left|f2 to view)\b/i
+/** The model row of the footer ("GPT-6.2-Sol default · <cwd> · <title>"): the first row of the footer block, above the "← for agents · ? for shortcuts" row. */
+const MODEL_ROW = /^\s*GPT-[\w.-]+/i
+/** F-464 (8 Dec 2026): Codex 0.174.0 WRAPS a footer row that is longer than the window onto the rows below it (0.167.0 cut it with "…"): at 46 columns "GPT-6.2-Sol default · /home/…/saw/codex-new/…" takes three rows, at 80 columns two, and a long cwd or thread title does the same at 120.
+ *  A row of that wrap is neither a footer row nor a status row, and the box was read as "no composer" (every send refused as composer-unavailable, and a typed draft not seen). At most this many such rows sit under a footer row. */
+const FOOTER_WRAP_MAX = 4
+const ACTIVITY_ROW = /^\s*(?:[\u2022\u25a0]|Working\b|Worked for\b)/
+/** A row that can never be the wrapped rest of a footer row: a reply or activity row, a menu option or footer, a prompt line. These keep the box unreadable (fail closed) wherever they are. */
+const notWrapped = (l: string) => ACTIVITY_ROW.test(l) || OPTION_UNDER_CURSOR.test(l) || MENU_FOOTER.test(l) || INPUT_LINE.test(l)
 const WORKING_LINE = /Working\s*\(\d+s?[^)]*esc to interrupt/i
 const BACKGROUND = /(\d+)\s+background\s+terminals?\s+running/i
 
@@ -81,6 +89,23 @@ export function composer(lines: readonly string[]): { text: string; collapsed: b
   return current ? { text: current.text, collapsed: current.collapsed } : null
 }
 
+/** True when a row below the first footer row is not part of the footer: not blank, a rule, a footer or status row, or (F-464) one of at most FOOTER_WRAP_MAX rows of the wrapped model row, right under it. Rows under the shortcuts row are never a wrap. */
+function strayBelowFooter(lines: readonly string[], footer: number): boolean {
+  // A real screen has ONE model row. A second one below the first "footer" row means the first was a row of the draft that starts like it ("GPT-5 notes": text typed after an empty first row), so the box is not read (Agent 12's review).
+  if (MODEL_ROW.test(lines[footer]) && lines.slice(footer + 1).some(l => MODEL_ROW.test(l))) return true
+  let run = 0
+  let underModel = MODEL_ROW.test(lines[footer])
+  for (let k = footer + 1; k < lines.length; k++) {
+    const l = lines[k]
+    if (!l.trim() || RULE_LINE.test(l)) { underModel = false; run = 0; continue }
+    if (COMPOSER_FOOTER.test(l)) { underModel = MODEL_ROW.test(l); run = 0; continue }
+    if (FOOTER_STATUS.test(l)) { underModel = false; run = 0; continue }
+    if (underModel && run < FOOTER_WRAP_MAX && !notWrapped(l)) { run++; continue }
+    return true
+  }
+  return false
+}
+
 function composerFrame(lines: readonly string[]): { index: number; footer: number; text: string; collapsed: boolean } | null {
   for (let i = lines.length - 1; i >= 0; i--) {
     const m = INPUT_LINE.exec(lines[i])
@@ -88,7 +113,7 @@ function composerFrame(lines: readonly string[]): { index: number; footer: numbe
     // Find the footer AFTER this prompt, never a stale footer above the current draft.
     const footer = lines.findIndex((l, n) => n > i && COMPOSER_FOOTER.test(l))
     const end = footer < 0 ? lines.length : footer
-    if (footer >= 0 && lines.slice(footer + 1).some(l => l.trim() && !RULE_LINE.test(l) && !COMPOSER_FOOTER.test(l) && !FOOTER_STATUS.test(l))) return null
+    if (footer >= 0 && strayBelowFooter(lines, footer)) return null
     // The rule drawn under the prompt (and under a multi-row draft) is the box's edge, not a row of what is typed.
     const after = lines.slice(i + 1, end).filter(l => !RULE_LINE.test(l))
     // A blank paragraph is fine; native response/activity rows are not composer continuations.
@@ -107,11 +132,27 @@ export function ownedComposerTail(lines: readonly string[], pasted: string): { t
   if (menuOnScreen(lines)) return null
   // The footer is the block of footer rows at the bottom (blank rows and the box's rule left out): its FIRST row is where the draft ends. Codex 0.167 has two of them ("GPT-… · cwd · title", then "← for agents · ? for shortcuts").
   let footer = -1
+  // F-464: rows of a WRAPPED footer row sit below the model row and above the shortcuts row (or at the very bottom: with a draft typed, Codex leaves the shortcuts row out). Going up they are held as `pending`, and they belong to the footer
+  // only when a footer row is found above them; once the model row is reached nothing above it is part of the footer, so the draft's own rows are never taken for a wrap.
+  let pending = 0
+  let model = false
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (!lines[i].trim() || RULE_LINE.test(lines[i])) continue
-    if (COMPOSER_FOOTER.test(lines[i])) { footer = i; continue }
+    const l = lines[i]
+    if (!l.trim() || RULE_LINE.test(l)) {
+      if (pending > 0) break
+      continue
+    }
+    if (COMPOSER_FOOTER.test(l)) {
+      // Rows held under a footer row are its wrap only when that row is the model row; under the shortcuts row they are something else on the screen.
+      if (pending > 0 && !MODEL_ROW.test(l)) break
+      footer = i
+      pending = 0
+      if (MODEL_ROW.test(l)) model = true
+      continue
+    }
     // A status row BELOW the footer rows ("78% context left") belongs to them; one above them is a row of the draft.
-    if (footer < 0 && FOOTER_STATUS.test(lines[i])) continue
+    if (footer < 0 && FOOTER_STATUS.test(l)) continue
+    if (!model && pending < FOOTER_WRAP_MAX && !notWrapped(l)) { pending++; continue }
     break
   }
   if (footer < 3) return null

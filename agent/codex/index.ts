@@ -106,6 +106,14 @@ type Outcome = Exclude<CodexState, 'ok' | 'not-installed'>
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const codexError = (status: number, code: CodexState, text: string) => Object.assign(apiError(status, text), { code })
 
+/**
+ * F-464 (8 Dec 2026): the CRM's HTTP answers that say "not now", not "no": any 5xx (it is failing: 500, 502, 503, 504), 429 (it is busy: the CRM's own limit, its firewall, or this app's own CRM
+ * cooldown, which answers 429 locally) and 408 (it timed out). They carry no verdict on the person, exactly like an answer that never came, so a Codex start treats them the same way: it goes
+ * on the login already in place on this PC (and says so in the log), or, with none in place, refuses and says WHY. Every definite answer is not in this list and still ends the start: 401 (the
+ * CRM session ended), the 404/403 and 409 that mean no subscription, turned off or disabled, any other 4xx, and a 200 whose body is not a login.
+ */
+export const isCrmNotNow = (status: number | null): status is number => status !== null && ((status >= 500 && status <= 599) || status === 429 || status === 408)
+
 export function createCodex(o: CodexOptions): CodexManager {
   const log = o.log
   const now = o.now ?? Date.now
@@ -442,7 +450,7 @@ export function createCodex(o: CodexOptions): CodexManager {
   // ── fetching ───────────────────────────────────────────────────────────────────────────────
 
   /** Asks the CRM for the person's login. Never overwrites a changed file (settle first). */
-  async function pull(checked?: { session: CrmSession; at: number; result: CodexCredential }): Promise<{ kind: 'ok'; revision: number; replaced: boolean } | { kind: 'none' | 'expired' | 'offline' | 'error' }> {
+  async function pull(checked?: { session: CrmSession; at: number; result: CodexCredential }): Promise<{ kind: 'ok'; revision: number; replaced: boolean } | { kind: 'offline'; /** null: no answer came; else the HTTP status of the "not now" answer (F-464). */ status: number | null } | { kind: 'none' | 'expired' | 'error' }> {
     const s = checked?.session ?? o.session(), at = checked?.at ?? now()
     if (!s) {
       set('sign-in-needed', 'Sign in to the CRM first: Codex uses the Codex subscription the CRM gives you.')
@@ -454,7 +462,13 @@ export function createCodex(o: CodexOptions): CodexManager {
     } catch (e) {
       if (e instanceof CrmError && e.status === null) {
         set('crm-offline', "The CRM can't be reached right now.")
-        return { kind: 'offline' }
+        return { kind: 'offline', status: null }
+      }
+      if (e instanceof CrmError && isCrmNotNow(e.status)) {
+        // F-464: a CRM that is failing, busy or timing out has not said anything about THIS person: the same unknown as no answer. Only the status is put in the log and the status text (the CRM's own words are not).
+        log.warn(`F-464: the CRM answered ${e.status} to the Codex subscription request: not a verdict on this person, treated like no answer`)
+        set('crm-offline', `The CRM can't give the Codex subscription right now (it answered ${e.status}).`)
+        return { kind: 'offline', status: e.status }
       }
       log.warn(`F-134: the CRM wouldn't give the Codex subscription: ${message(e)}`)
       set('error', message(e))
@@ -669,7 +683,18 @@ export function createCodex(o: CodexOptions): CodexManager {
           if (got.kind === 'expired') throw codexError(409, 'sign-in-needed', status().hint ?? 'Sign in to the CRM first.')
           if (got.kind === 'none') throw codexError(409, (lastOutcome === 'ok' ? 'no-subscription' : lastOutcome) as CodexState, outcomeHint ?? 'The CRM has no Codex subscription for you.')
           if (got.kind === 'error') throw codexError(503, 'error', outcomeHint ?? "The CRM couldn't give the Codex subscription.")
-          if (got.kind === 'offline' && !hasLogin(paths) && !key) throw codexError(503, 'crm-offline', "The CRM can't be reached, so Codex has no login to start with.")
+          if (got.kind === 'offline' && got.status === null && !hasLogin(paths) && !key) throw codexError(503, 'crm-offline', "The CRM can't be reached, so Codex has no login to start with.")
+          if (got.kind === 'offline' && got.status !== null) {
+            // F-464: the CRM answered with a "not now" (5xx, 429, 408). It is the same unknown as no answer, but an answer is a sign the CRM is there, so the login used must be THIS person's:
+            // the one in place counts only when its sidecar says it was fetched for the person signed in now. (The no-answer path above asks only that a file is there; it is left as it was.)
+            const side = readSidecar(paths)
+            const there = hasLogin(paths)
+            const mine = there && side !== null && side.userId === o.session()?.user.id
+            if (!mine && !key) {
+              throw codexError(503, 'crm-offline', `The CRM answered ${got.status} instead of the Codex subscription (nothing is wrong with your account), and ${there ? "the Codex login in place on this PC is not the one fetched for you" : 'this PC has no Codex login in place'}, so Codex has nothing to start with. Try again when the CRM is back.`)
+            }
+            log.warn(`F-464: the CRM answered ${got.status} to the Codex subscription request; chat ${sessionId.slice(0, 8)} starts on the Codex login already in place on this PC (not checked with the CRM just now)`)
+          }
           // Offline with an unchanged login already here: it is the one fetched last, and it is used.
         }
         leases.add(sessionId)

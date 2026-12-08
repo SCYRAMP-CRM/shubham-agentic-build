@@ -118,6 +118,9 @@ export const LATCH_CLASSES: Readonly<Record<string, LatchClass>> = {
   agent_set_home: 'refuse',
   agent_set_engine: 'refuse',
   browser_open: 'refuse',
+  // F-464: it acts (a port of the PC is opened on the tailnet): a spoken line cannot do it.
+  link_share: 'refuse',
+  link_unshare: 'refuse',
   ssh_open: 'refuse',
   ssh_type: 'refuse',
   ssh_close: 'refuse',

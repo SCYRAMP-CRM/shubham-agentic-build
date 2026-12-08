@@ -3,6 +3,7 @@ rem Brings this build up to the newest one published: fetch the build repo's mai
 rem packages again if they changed. The app runs this itself when you press Update on its Build page (through the guard).
 rem By hand, stop the app first.
 rem
+rem 8 Dec 2026: the merge is made with -c core.fileMode=false, so a file whose only difference is its MODE never blocks an update (it did on a Linux clone), and the failure sentence quotes git's own first error line.
 rem 5 Dec 2026 (Update on Shubham_Alter failed now and then with "fatal: Cannot fast-forward to multiple branches"): this was `git pull --ff-only`.
 rem A pull merges whatever FETCH_HEAD says, and FETCH_HEAD is written by EVERY fetch in this folder: a second fetch that overlapped the pull's own
 rem (the app's look at GitHub, which outlives the app) left two "for merge" lines in it and the pull refused. The merge here names its commit
@@ -60,7 +61,7 @@ set TRIES=0
 :again
 set /a TRIES+=1
 git fetch --quiet origin main >.git\sad-update-last.txt 2>&1
-if not errorlevel 1 git merge --ff-only origin/main >>.git\sad-update-last.txt 2>&1
+if not errorlevel 1 git -c core.fileMode=false merge --ff-only origin/main >>.git\sad-update-last.txt 2>&1
 if not errorlevel 1 goto updated
 echo git said:
 type .git\sad-update-last.txt
@@ -69,9 +70,11 @@ if %TRIES% lss 2 (
   ping -n 3 127.0.0.1 >nul
   goto again
 )
+echo The update failed: this build is unchanged. Git's reason ^(its own first error line^):
+findstr /b /c:"error:" /c:"fatal:" .git\sad-update-last.txt
 del .git\sad-update-last.txt 2>nul
 if defined HAVE rmdir %LOCK% 2>nul
-echo The update failed: this build is unchanged ^(online? signed in to GitHub? or another update check was running: try again^).
+echo ^(It can also be: no network, not signed in to GitHub, another update check running, or a file in this folder changed by hand. What git said is above.^)
 exit /b 1
 :updated
 type .git\sad-update-last.txt

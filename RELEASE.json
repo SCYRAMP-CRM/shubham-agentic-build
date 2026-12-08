@@ -1,9 +1,9 @@
 {
-  "version": "2026.12.08-1212",
-  "commit": "24b00140",
+  "version": "2026.12.08-1344",
+  "commit": "502b7d7b",
   "dirty": false,
-  "builtAt": "2026-12-08T06:42:04.253Z",
-  "devHash": "f94dd8ff5bf152a29917",
+  "builtAt": "2026-12-08T08:14:34.013Z",
+  "devHash": "20bab8c6678638208a57",
   "chatHost": {
     "protocol": 1,
     "version": 1
@@ -15,7 +15,7 @@
       "id": "local-machine",
       "name": "Lead (Z800)"
     },
-    "at": "2026-12-08T06:29:07.851Z"
+    "at": "2026-12-08T08:01:38.594Z"
   },
   "crmFsSha256": "29c80cc8580d598691f6dd347f3986bf43467a8cec33ec2049eb86534c018ba1",
   "source": "shubham-agentic-dev"

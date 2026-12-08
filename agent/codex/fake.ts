@@ -15,7 +15,9 @@ export interface FakeCodexCrm extends CodexCrm {
   /** F-138: 'api_key' = the subscription is an API key (apiKey is handed out, revision as stored); the default is a ChatGPT login. */
   kind: 'chatgpt' | 'api_key'
   apiKey: string
-  hand: 'login' | 'none' | 'disabled' | 'expired' | 'down' | 'error'
+  hand: 'login' | 'none' | 'disabled' | 'expired' | 'down' | 'error' | 'status'
+  /** F-464: with hand 'status', the credential GET answers a CrmError with this HTTP status (500, 502, 503, 429, 408, but also a definite 400/403). */
+  status: number
   calls: { credential: number; writeBack: number }
   /** Every write-back received (baseRevision and text), in order. */
   written: { baseRevision: number; authJson: string }[]
@@ -28,6 +30,7 @@ export function fakeCodexCrm(initial = { text: '{"fake":"seed"}', revision: 1 })
     kind: 'chatgpt',
     apiKey: 'sk-proj-FAKE-OPENAI-KEY-0000000000000001',
     hand: 'login',
+    status: 500,
     calls: { credential: 0, writeBack: 0 },
     written: [],
     async credential(): Promise<CodexCredential> {
@@ -43,6 +46,8 @@ export function fakeCodexCrm(initial = { text: '{"fake":"seed"}', revision: 1 })
           throw new CrmError("Couldn't reach the CRM", null)
         case 'error':
           throw new CrmError('The CRM answered 500', 500)
+        case 'status':
+          throw new CrmError(`The CRM answered ${f.status}`, f.status)
       }
       if (f.kind === 'api_key') return { kind: 'ok', login: { subscription: { id: 'sub-2', name: 'API Team' }, kind: 'api_key', revision: f.stored.revision, refreshedAt: null, apiKey: f.apiKey } }
       return {

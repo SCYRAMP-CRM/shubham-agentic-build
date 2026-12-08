@@ -340,4 +340,5 @@ export const SERVER_ONLY_TOOLS: readonly { label: string; tools: readonly string
 ]
 
 /** The chat tools that are NOT Server-only, so a chat made on a PC can still use them on its own floor. */
-export const LOCAL_CHAT_TOOLS: readonly string[] = ['list_chats', 'read_chat', 'send_to_chat', 'broadcast_to_chats']
+// F-464: link_share / link_unshare are answered on the chat's own PC and need no Server.
+export const LOCAL_CHAT_TOOLS: readonly string[] = ['list_chats', 'read_chat', 'send_to_chat', 'broadcast_to_chats', 'link_share', 'link_unshare']

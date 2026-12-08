@@ -193,6 +193,7 @@ import { createQuickForwarding } from './quick-forwarding.ts'
 import { quickUntappedSender } from '../../shared/quick-forwarding.ts'
 import { createToolsSeen, needsRefresh, toolsVersion } from './tools-seen.ts'
 import { TOOLS } from './tools.ts'
+import { linkShare, linkUnshare, type LinkPorts } from '../ports/link-tools.ts'
 import { contentTypeOf, createUploadStore, PIECE_BYTES } from './uploads.ts'
 import { createMediaShelf } from './media.ts'
 import { ATTACH_MAX_BYTES, isStoredName, safeName, storedName } from '../../shared/attachments.ts'
@@ -411,8 +412,17 @@ const NEEDS_SERVER = new Set([
   'browser_read',
 ])
 
+/**
+ * F-464: tools answered on the PC the chat RUNS ON, never passed on to the Server (a member PC's own Ports is the one to ask: the Server's would share the Server's port). They are not in NEEDS_SERVER, so they work with the Server away too.
+ * toolFor refuses them for a chat that does not run in this process, so an older member that still passes one on to the Server shares nothing there.
+ */
+const PC_LOCAL_TOOLS = new Set(['link_share', 'link_unshare'])
+
 /** F-118: tools that reach Shubham's own things (his task list, his phone, his WhatsApp, his screen, the app's memory, his CRM sign-in): the owner of the app's chats only. */
 const ADMIN_TOOLS = new Set([
+  // F-464: sharing a port of this PC on its tailnet: the owner's chats only (a staff or person's Assistant has no such tool).
+  'link_share',
+  'link_unshare',
   // F-337: agent memory (the Shubham Memory page's tools): the owner's chats only.
   'agent_memory_add',
   'agent_memory_recall',
@@ -692,6 +702,8 @@ export interface AgenticOptions {
   toolsRefreshEveryMs?: number
   /** F-463: start the upstream watch's timer (the app's main.ts says true; left out, as in every test, it never starts and nothing polls GitHub). */
   upstreamWatch?: boolean
+  /** F-464: this PC's own Ports (main.ts gives it), for the owner's chats' link_share / link_unshare. Left out (null), the two tools answer that Ports is not here. */
+  ports?: () => LinkPorts | null
   /** F-294, tests: how long a chat must be away from its question before the prompts a person ignored in it are let go (3 s: a state that blinks while a chat paints must not undo an ignore). */
   approvalIgnoreGraceMs?: number
   /** Claude subscription failover: how long a chat told /exit gets to end itself before it is stopped the usual way (15 s). Tests shorten it. */
@@ -8128,7 +8140,7 @@ export function createAgentic(o: AgenticOptions): Agentic {
     if (me.policy && (!isStaffPolicy(me.policy) || !staffToolAllowed(name, me.policy))) throw staffDenied(name, me.policy)
     // C0: known runtime provenance is checked before forwarding, regardless of current binding or Server availability.
     if (runFenced(me.sessionId)) throw fencedToolError(me.sessionId, name, null)
-    if (mode() === 'member' && !isLocalSession(me.sessionId)) {
+    if (mode() === 'member' && !isLocalSession(me.sessionId) && !PC_LOCAL_TOOLS.has(name)) {
       // C0: normal forwarding needs a reachable Server, as before S1; it does NOT require a fresh administrator class for ordinary chats.
       // Only a staff-policy run's Server tools wait for fresh remote state. A local own-store origin stays independent of freshness.
       const link = needHub()
@@ -8504,6 +8516,17 @@ export function createAgentic(o: AgenticOptions): Agentic {
         if (name === 'ssh_read') return sshAnswer(sshWords(ssh.read(as, pick(), lines)))
         if (name === 'ssh_close') return sshAnswer(sshWords(ssh.close(as, pick())))
         return sshAnswer(sshWords(await ssh.type(as, pick(), { text: args.text, enter: args.enter, key: args.key, wait: args.wait, lines: args.lines })))
+      }
+      // F-464 (Shubham, 8 Dec 2026: "a PC should be able to expose any link how they want it to. It should not ask you why it needs permissions to do it."): the owner's chats share a port of THEIR OWN PC on its tailnet
+      // through this PC's Ports, with no question. Tailnet only (Ports' gate; no Funnel, no root address), answered here and never passed on (PC_LOCAL_TOOLS), and only for a chat that runs in this process.
+      case 'link_share':
+      case 'link_unshare': {
+        if (!sid || !chats.info(sid)) throw apiError(409, `${name} works on the PC the chat runs on, and this chat does not run on ${self().name}. If it runs on another PC, that PC needs the newest build.`)
+        const p = o.ports?.() ?? null
+        if (!p) throw apiError(409, 'Ports is not available on this PC, so nothing can be shared from here.')
+        const r = name === 'link_share' ? await linkShare(p, args.port) : await linkUnshare(p, args.port)
+        log?.info(`${name}: ${tag}: port ${r.port} ${r.status}`)
+        return json(r)
       }
       case 'show_screen': {
         const want = typeof args.pc === 'string' ? args.pc.trim() : ''

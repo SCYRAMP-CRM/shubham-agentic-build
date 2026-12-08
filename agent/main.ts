@@ -415,6 +415,8 @@ export async function startAgent(config: Config, log: Logger = rootLog, extras: 
     // F-463: the upstream watch's timer runs in the real app only (SAD_UPSTREAM_WATCH=off turns it off without a code change).
     upstreamWatch: process.env.SAD_UPSTREAM_WATCH !== 'off',
     crmUrl,
+    // F-464: this PC's own Ports, for the owner's chats' link_share / link_unshare (after crmUrl: crm-url.test.ts pins what comes before it).
+    ports: () => portsMod,
     pcKey,
     // Order o68f0: the overlay Assistant's SSH tools use the Server's terminals (made further down; only called once the agent runs).
     ssh: () => (role === 'hub' ? sshTerm.assistant : null),

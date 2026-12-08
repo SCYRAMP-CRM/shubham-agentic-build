@@ -14,6 +14,10 @@
 # The second waits for the first (2 s steps, at most SAD_UPDATE_LOCK_WAIT_S seconds, 540 = 9 minutes) and then finds the build already current. Its "updating from" hash is
 # read AFTER it has the lock. A lock that nobody has written to for 15 minutes is the leftover of an update that was ended (killed, the PC switched off): the update takes
 # about 1 to 3 minutes, so 15 is never a live one. No process number is compared: this script and Update.cmd do not even see the same ones (Git Bash counts its own).
+# 8 Dec 2026 (the Z800 stayed on a week-old build): the merge is made with -c core.fileMode=false. A file whose only difference from the index is its MODE (a chmod +x on start.sh,
+# left on that clone for weeks) counted as a "local change", and the merge refused with "Your local changes ... would be overwritten" the moment a build changed that file; the
+# old failure sentence then blamed the network and the sign-in. A mode-only difference never blocks an update now, a real edit of a file still does (git's own refusal), and the
+# failure sentence quotes git's own first error line before the list of the other things it can be.
 # The cost of a leftover that is not 15 minutes old yet: a clear refusal after the wait ("try again later"); never a hang and never a half update.
 # When no lock can be made in .git at all, the update goes ahead without one, as before.
 cd "$(dirname "$0")" || exit 1
@@ -55,7 +59,7 @@ out=.git/sad-update-last.txt
 tries=0
 while :; do
   tries=$((tries + 1))
-  if git fetch --quiet origin main >"$out" 2>&1 && git merge --ff-only origin/main >>"$out" 2>&1; then break; fi
+  if git fetch --quiet origin main >"$out" 2>&1 && git -c core.fileMode=false merge --ff-only origin/main >>"$out" 2>&1; then break; fi
   echo "git said:"
   cat "$out"
   if [ "$tries" -lt 2 ]; then
@@ -63,8 +67,10 @@ while :; do
     sleep 2
     continue
   fi
+  reason=$(grep -m1 -E '^(error|fatal):' "$out" | cut -c1-300)
   rm -f "$out"
-  echo "The update failed: this build is unchanged (online? signed in to GitHub (gh auth login)? or another update check was running: try again)."
+  echo "The update failed: this build is unchanged. Git's reason: ${reason:-git gave none (what it said is above)}"
+  echo "(It can also be: no network, not signed in to GitHub (gh auth login), another update check running, or a file in this folder changed by hand.)"
   exit 1
 done
 cat "$out"
