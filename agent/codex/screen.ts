@@ -12,8 +12,17 @@
 //   a menu    "› 1. Yes, …" under the cursor, and a footer such as "Press enter to confirm or Esc to go back" (approvals are off in these chats, so a menu is rare: a sign-in
 //             screen, a model-migration notice)
 //
-// Codex draws no rule lines around its input (Claude's box is rule, line, rule), so the "menu replaced the input box" test Claude's screen uses does not apply: a menu
+// Codex 0.163.0 drew no rule lines around its input (Claude's box is rule, line, rule), so the "menu replaced the input box" test Claude's screen uses does not apply: a menu
 // is a numbered option under the cursor, or one of the menu footers, near the bottom of the screen.
+//
+// F-464 (8 Dec 2026, read from the Vivek chats on DESKTOP-V4QLGML, Codex 0.167): the box now IS drawn like Claude's, a full-width rule above and below the prompt line, and the footer grew a row:
+//   idle      ──────────────────────────────────────────────────────────
+//             › Ask Codex to do anything
+//             ──────────────────────────────────────────────────────────
+//               GPT-6.1-Sol xhigh · ~\Documents\shubham-agentic · <the thread title>
+//               ← for agents · ? for shortcuts                                    ⚠ 2 warnings · f2 to view
+//   working   the same, its last row "← for agents · esc to interrupt"
+// The rule under the prompt used to be read as a second row of what is typed ("Ask Codex to do anything\n────…" is not the placeholder), so EVERY send to such a chat was refused as "unsent text in its box" (blocked 'draft').
 
 /** Squashed text (all whitespace removed), like the pool's: the TUI paints with cursor moves, so spaced words aren't there to match. */
 export const CODEX_RUNNING_RE = /esctointerrupt/i
@@ -29,7 +38,11 @@ const OPTION_UNDER_CURSOR = /^\s*[›❯»>]\s*\d{1,2}\.\s+\S/
 const MENU_FOOTER = /(?:press\s+)?enter\s+to\s+(?:confirm|select|continue)|esc(?:ape)?\s+to\s+(?:cancel|go\s+back)/i
 const INPUT_LINE = /^\s*[›❯»](?!\s*\d{1,2}\.\s)\s?(.*)$/
 const PLACEHOLDER = /^Ask Codex to do anything$/i
-const COMPOSER_FOOTER = /^\s*(?:GPT-[\w.-]+|\?\s*for shortcuts|tab\s+to\s+queue\s+message\b)/i
+const COMPOSER_FOOTER = /^\s*(?:GPT-[\w.-]+|←\s*for\s+agents\b|\?\s*for shortcuts|tab\s+to\s+queue\s+message\b)/i
+/** A full-width rule of the box drawing characters (Codex 0.167 draws one above and one below its input line). Never typed text: a person's own row of eight box-drawing characters is the one case it could be, and it is then only left out of the draft, never added to it. */
+const RULE_LINE = /^\s*[\u2500-\u257f]{8,}\s*$/
+/** What Codex prints after the footer rows: the status tail of a footer row ("78% context left", "⚠ 2 warnings · f2 to view"). */
+const FOOTER_STATUS = /^\s*.*\b(?:context left|tokens left|f2 to view)\b/i
 const WORKING_LINE = /Working\s*\(\d+s?[^)]*esc to interrupt/i
 const BACKGROUND = /(\d+)\s+background\s+terminals?\s+running/i
 
@@ -75,8 +88,9 @@ function composerFrame(lines: readonly string[]): { index: number; footer: numbe
     // Find the footer AFTER this prompt, never a stale footer above the current draft.
     const footer = lines.findIndex((l, n) => n > i && COMPOSER_FOOTER.test(l))
     const end = footer < 0 ? lines.length : footer
-    if (footer >= 0 && lines.slice(footer + 1).some(l => l.trim() && !COMPOSER_FOOTER.test(l) && !/^\s*.*\b(?:context left|tokens left|f2 to view)\b/i.test(l))) return null
-    const after = lines.slice(i + 1, end)
+    if (footer >= 0 && lines.slice(footer + 1).some(l => l.trim() && !RULE_LINE.test(l) && !COMPOSER_FOOTER.test(l) && !FOOTER_STATUS.test(l))) return null
+    // The rule drawn under the prompt (and under a multi-row draft) is the box's edge, not a row of what is typed.
+    const after = lines.slice(i + 1, end).filter(l => !RULE_LINE.test(l))
     // A blank paragraph is fine; native response/activity rows are not composer continuations.
     if (after.some(l => /^\s*(?:[•■]|Working\b|Worked for\b)/.test(l))) return null
     const text = [m[1], ...after].join('\n').trim()
@@ -91,10 +105,17 @@ function composerFrame(lines: readonly string[]): { index: number; footer: numbe
  */
 export function ownedComposerTail(lines: readonly string[], pasted: string): { text: string; collapsed: false } | null {
   if (menuOnScreen(lines)) return null
+  // The footer is the block of footer rows at the bottom (blank rows and the box's rule left out): its FIRST row is where the draft ends. Codex 0.167 has two of them ("GPT-… · cwd · title", then "← for agents · ? for shortcuts").
   let footer = -1
-  for (let i = lines.length - 1; i >= 0; i--) if (COMPOSER_FOOTER.test(lines[i])) { footer = i; break }
-  if (footer < 3 || lines.slice(footer + 1).some(l => l.trim() && !COMPOSER_FOOTER.test(l) && !/\b(?:context left|tokens left|f2 to view)\b/i.test(l))) return null
-  const body = lines.slice(0, footer)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].trim() || RULE_LINE.test(lines[i])) continue
+    if (COMPOSER_FOOTER.test(lines[i])) { footer = i; continue }
+    // A status row BELOW the footer rows ("78% context left") belongs to them; one above them is a row of the draft.
+    if (footer < 0 && FOOTER_STATUS.test(lines[i])) continue
+    break
+  }
+  if (footer < 3) return null
+  const body = lines.slice(0, footer).filter(l => !RULE_LINE.test(l))
   if (body.some(l => /^\s*(?:[\u2022\u25a0]|Working\b|Worked for\b)/.test(l))) return null
   const first = body.findIndex(l => l.trim())
   const prompt = INPUT_LINE.exec(body[first] ?? '')

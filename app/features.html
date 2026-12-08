@@ -6595,6 +6595,41 @@
     ],
     "done": null,
     "doneNote": ""
+  },
+  {
+    "id": "F-464",
+    "title": "Each PC's own chats run and stay usable without the Server, and its own Tailscale URL works",
+    "said": "i wnat you the tell agentic platfomr lead to please make sure that pc own cahts should run whther eor not the server is running d i shoul dbe able to access their tailacasle url as well adn use the chats currently i can type and do shit if server is off that pancis me",
+    "added": "2026-12-08",
+    "notes": [
+      "8 Dec 2026: relayed to the Lead by Agent 17; today the Vivek Lead (Codex on DESKTOP-V4QLGML) says the hub cannot be reached, the floors are read-only here and no chat of theirs can start; new Codex starts also wait for the CRM (agent/codex/index.ts acquire() -> pull()).",
+      "8 Dec 2026, Shubham (relayed by Agent 17): \"a PC should be able to expose any link how they want it to. It should not ask you why it needs permissions to do it.\" (a PC's agents/owner must be able to publish any local port as a link, e.g. Tailscale serve/funnel: the Vivek checklist on DESKTOP-V4QLGML 127.0.0.1:8765 -> https://desktop-v4qlgml.tail36192f.ts.net/, without a permission prompt or justification step)",
+      "8 Dec 2026 (Agent 12): Shubham's Codex input-bar error ('Ask Codex to do anything', every send to a Codex chat refused 'unsent text in its box', hub log 'delivery blocked (draft)'): Codex 0.167 draws a rule above and below its input line; composerFrame() (agent/codex/screen.ts) read the rule under the prompt as typed text, so the EMPTY box counted as an unsent draft. Fix 1976b226 + b399638f: rule rows are not typed rows and '← for agents' is a footer row; 20 new tests on the real Vivek Lead / UI Inspector screens; real typed text, dashes, menus still fail closed. Every PC that hosts Codex chats (DESKTOP-V4QLGML included) needs the Update."
+    ],
+    "done": null,
+    "doneNote": ""
+  },
+  {
+    "id": "F-465",
+    "title": "Composer: a proper text-like input bar for terminal chats (not the strict terminal line)",
+    "said": "Also now, one more thing that we have to do and implement: if you see the input bar that we currently have for the terminal, it is a strict tab. It is not like text where we can type. Implement that because that gets easier than the advanced input bar. I don't want the blocky input bar. I want the proper advanced input bar, just like we have it in text or a Word document. You know what I mean? And what do you call it? Give me a nomenclature for it.",
+    "added": "2026-12-08",
+    "notes": [
+      "8 Dec 2026: Lead proposed the name \"Composer\" (the text-like bar) next to \"Terminal line\" (the strict raw terminal input, kept as a setting); waits for Shubham to pick the name and the Enter rule."
+    ],
+    "done": null,
+    "doneNote": ""
+  },
+  {
+    "id": "F-466",
+    "title": "Remove the MCP and Dependencies pages; keep a single Setup page",
+    "said": "remove the mcp and dependencies page and keep a singel setup page please",
+    "added": "2026-12-08",
+    "notes": [
+      "8 Dec 2026: Lead asked Agent 9 for a read-only report first: what the MCP and Dependencies pages hold, what Setup already has, what must move into Setup."
+    ],
+    "done": null,
+    "doneNote": ""
   }
 ]
 </script>
