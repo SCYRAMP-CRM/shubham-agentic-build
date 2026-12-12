@@ -9,6 +9,11 @@ const text = (v: unknown): string => typeof v === 'string' ? String(clean(v)) : 
   ? v.filter(obj).filter(p => ['text','input_text','output_text'].includes(String(p.type))).map(p => text(p.text)).join('\n') : ''
 export interface CompleteHistoryOptions { id: string; cwd: string; timestamp: string }
 
+// Claude's advisor is provider-managed, and its result is opaque to Codex.
+// Neither half is a portable tool call. Other server tools still fail closed.
+const isClaudeAdvisorBlock = (p: unknown) => obj(p)
+  && (p.type === 'advisor_tool_result' || (p.type === 'server_tool_use' && p.name === 'advisor'))
+
 /** Stream every compatible turn. The bounded context exporters remain available separately. */
 export function* completeCodexToClaude(lines: Iterable<string>, o: CompleteHistoryOptions): Generator<string> {
   let parent: string | null = null, count = 0
@@ -114,8 +119,15 @@ export function* completeClaudeToCodex(lines: Iterable<string>, o: CompleteHisto
       yield* finish(at); yield* message('user', [{ type: 'input_text', text: text(r.attachment.prompt) }], at); continue
     }
     if ((r.type !== 'user' && r.type !== 'assistant') || !obj(r.message)) continue
-    if (typeof r.uuid === 'string') { const key=r.uuid+':'+createHash('sha256').update(JSON.stringify(r.message)).digest('hex');if (seen.has(key)) continue; if (seen.size >= 8192) seen.clear(); seen.add(key) }
-    const parts = typeof r.message.content === 'string' ? [{ type: 'text', text: r.message.content }] : Array.isArray(r.message.content) ? r.message.content : []
+    const sourceParts = r.message.content
+    const portable = Array.isArray(sourceParts) && sourceParts.some(isClaudeAdvisorBlock)
+      ? sourceParts.filter(p => !isClaudeAdvisorBlock(p)) : null
+    // Drop these before replay deduplication and turn detection: an advisor-only
+    // row is not a turn, and a changed opaque result is not a changed message.
+    if (portable?.length === 0) continue
+    const projected = portable ? { ...r.message, content: portable } : r.message
+    if (typeof r.uuid === 'string') { const key=r.uuid+':'+createHash('sha256').update(JSON.stringify(projected)).digest('hex');if (seen.has(key)) continue; if (seen.size >= 8192) seen.clear(); seen.add(key) }
+    const parts = typeof projected.content === 'string' ? [{ type: 'text', text: projected.content }] : Array.isArray(projected.content) ? projected.content : []
     if (r.type === 'user' && parts.some(p => obj(p) && p.type !== 'tool_result')) yield* finish(at)
     for (const p of parts) {
       if (!obj(p)) continue
